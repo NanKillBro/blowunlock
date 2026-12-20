@@ -191,6 +191,13 @@ class RelaySessionClient(
                 if (!packetDeferred.isCompleted) packetDeferred.completeExceptionally(t)
             }
 
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+                if (!packetDeferred.isCompleted) {
+                    packetDeferred.completeExceptionally(IllegalStateException("Relay closed ($code: $reason)"))
+                }
+            }
+
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (!packetDeferred.isCompleted) {
                     packetDeferred.completeExceptionally(IllegalStateException("Relay closed ($code: $reason)"))
@@ -233,6 +240,7 @@ class RelaySessionClient(
 
     suspend fun openUnlockSession(
         wake: WakeMessage,
+        timeoutMs: Long = DEFAULT_UNLOCK_TIMEOUT_MS,
         resolveEncryptionKey: (deviceId: String) -> String?
     ): ActiveUnlockSession = withContext(Dispatchers.IO) {
         val packetDeferred = CompletableDeferred<FramedPacket>()
@@ -262,6 +270,13 @@ class RelaySessionClient(
                 if (!packetDeferred.isCompleted) packetDeferred.completeExceptionally(t)
             }
 
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+                if (!packetDeferred.isCompleted) {
+                    packetDeferred.completeExceptionally(IllegalStateException("Relay closed ($code: $reason)"))
+                }
+            }
+
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (!packetDeferred.isCompleted) {
                     packetDeferred.completeExceptionally(IllegalStateException("Relay closed ($code: $reason)"))
@@ -270,7 +285,7 @@ class RelaySessionClient(
         })
 
         try {
-            val frame = withTimeout(15_000L) { packetDeferred.await() }
+            val frame = withTimeout(timeoutMs) { packetDeferred.await() }
             if (frame.packetId != PacketFraming.PACKET_ID_UNLOCK_REQUEST) {
                 ws.close(1000, "bad packet")
                 throw IllegalStateException("Unexpected packet ID 0x${frame.packetId.toString(16)}")
@@ -316,7 +331,7 @@ class RelaySessionClient(
                 transport = WebSocketUnlockTransport(ws, "Cloud")
             )
         } catch (e: Exception) {
-            ws.close(1000, "abort")
+            ws.cancel()
             throw e
         }
     }
@@ -386,6 +401,8 @@ class RelaySessionClient(
     }
 
     companion object {
+        const val DEFAULT_UNLOCK_TIMEOUT_MS = 8_000L
+
         val sharedHttpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
                 .connectTimeout(10, TimeUnit.SECONDS)

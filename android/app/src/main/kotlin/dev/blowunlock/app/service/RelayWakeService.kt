@@ -78,9 +78,13 @@ class RelayWakeService : Service() {
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
+    private val wsLock = Any()
+
     @Volatile
     private var activeWs: WebSocket? = null
     private var connectJob: Job? = null
+    @Volatile
+    private var waitingBackoff = false
     private var backoffMs = 2_000L
 
     private lateinit var connectivityManager: ConnectivityManager
@@ -101,9 +105,13 @@ class RelayWakeService : Service() {
             if (!hasInternet()) {
                 EventLogStore.log("NET", "All internet lost; pausing WebSocket retries")
                 if (store.loadConfig().serviceEnabled) {
-                    connectJob?.cancel()
-                    activeWs?.cancel()
-                    activeWs = null
+                    synchronized(wsLock) {
+                        connectJob?.cancel()
+                        connectJob = null
+                        waitingBackoff = false
+                        activeWs?.cancel()
+                        activeWs = null
+                    }
                     status.value = ConnectionStatus.OFFLINE
                     statusDetail.value = "Offline (paused)"
                     refreshServiceNotification()
@@ -166,7 +174,7 @@ class RelayWakeService : Service() {
             }
             ACTION_RECONNECT -> {
                 backoffMs = 1_000L
-                stopWebSocketOnly()
+                stopWebSocketOnly(reason = "reconnecting")
                 syncTransports()
             }
             ACTION_START -> {
@@ -208,11 +216,9 @@ class RelayWakeService : Service() {
         }
 
         if (cfg.serviceEnabled) {
+            backoffMs = 1_000L
+            scheduleConnect(immediate = true)
             registerNetworkWatcher()
-            if (activeWs == null && (connectJob == null || !connectJob!!.isActive)) {
-                backoffMs = 1_000L
-                scheduleConnect(immediate = true)
-            }
         } else {
             stopWebSocketOnly()
             unregisterNetworkWatcher()
@@ -220,13 +226,21 @@ class RelayWakeService : Service() {
         refreshServiceNotification()
     }
 
-    private fun stopWebSocketOnly() {
-        connectJob?.cancel()
-        connectJob = null
-        activeWs?.close(1000, "stopped")
-        activeWs = null
+    private fun stopWebSocketOnly(reason: String = "disabled") {
+        val hadActive = synchronized(wsLock) {
+            val active = activeWs != null || connectJob != null || status.value != ConnectionStatus.STOPPED
+            connectJob?.cancel()
+            connectJob = null
+            waitingBackoff = false
+            activeWs?.close(1000, "stopped")
+            activeWs = null
+            active
+        }
         status.value = ConnectionStatus.STOPPED
         statusDetail.value = "Stopped"
+        if (hadActive) {
+            EventLogStore.log("WS", "Disconnected ($reason)")
+        }
     }
 
     private fun teardownAll() {
@@ -302,21 +316,29 @@ class RelayWakeService : Service() {
     }
 
     private fun scheduleConnect(immediate: Boolean) {
-        connectJob?.cancel()
-        connectJob = scope.launch {
-            if (!immediate) {
-                if (!hasInternet()) {
-                    status.value = ConnectionStatus.OFFLINE
-                    statusDetail.value = "Offline (paused)"
-                    refreshServiceNotification()
-                    EventLogStore.log("WS", "Skipped retry while offline")
-                    return@launch
-                }
-                delay(backoffMs)
-                backoffMs = min(backoffMs * 2, 60_000L)
+        synchronized(wsLock) {
+            if (immediate && (activeWs != null || (connectJob?.isActive == true && !waitingBackoff))) {
+                return
             }
-            if (!isActive || !store.loadConfig().serviceEnabled) return@launch
-            connectNow()
+            connectJob?.cancel()
+            waitingBackoff = !immediate
+            connectJob = scope.launch {
+                if (!immediate) {
+                    if (!hasInternet()) {
+                        waitingBackoff = false
+                        status.value = ConnectionStatus.OFFLINE
+                        statusDetail.value = "Offline (paused)"
+                        refreshServiceNotification()
+                        EventLogStore.log("WS", "Skipped retry while offline")
+                        return@launch
+                    }
+                    delay(backoffMs)
+                    backoffMs = min(backoffMs * 2, 60_000L)
+                }
+                waitingBackoff = false
+                if (!isActive || !store.loadConfig().serviceEnabled) return@launch
+                connectNow()
+            }
         }
     }
 
@@ -354,63 +376,80 @@ class RelayWakeService : Service() {
             .header("Authorization", "Bearer ${cfg.adminSecret}")
             .build()
 
-        activeWs?.cancel()
-        activeWs = wsClient.newWebSocket(req, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                backoffMs = 2_000L
-                status.value = ConnectionStatus.CONNECTED
-                statusDetail.value = "Connected"
-                refreshServiceNotification()
-                EventLogStore.log("WS", "Connected to relay")
-            }
-
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                if (text == "pong") return
-                try {
-                    val wake = ProtocolJson.codec.decodeFromString<WakeMessage>(text)
-                    if (wake.type == "unlock_wake" && wake.sessionId.isNotBlank()) {
-                        handleWake(wake)
+        synchronized(wsLock) {
+            if (!store.isServiceEnabled()) return
+            activeWs?.cancel()
+            activeWs = wsClient.newWebSocket(req, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    synchronized(wsLock) {
+                        if (webSocket !== activeWs) {
+                            webSocket.close(1000, "superseded")
+                            return
+                        }
                     }
-                } catch (_: Exception) {
-                }
-            }
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (webSocket !== activeWs) return
-                activeWs = null
-                val code = response?.code
-                val reason = t.message ?: t.javaClass.simpleName
-                EventLogStore.log("WS", "Failure (http=${code ?: "none"}): $reason")
-                status.value = if (!hasInternet()) ConnectionStatus.OFFLINE else ConnectionStatus.ERROR
-                statusDetail.value = when {
-                    code == 401 -> "Unauthorized (check secret)"
-                    !hasInternet() -> "Offline (paused)"
-                    else -> "Disconnected, retrying..."
-                }
-                refreshServiceNotification()
-                if (code != 401 && store.loadConfig().serviceEnabled) {
-                    scheduleConnect(immediate = false)
-                }
-            }
-
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (webSocket !== activeWs) return
-                activeWs = null
-                EventLogStore.log("WS", "Closed (code=$code, reason=${reason.ifBlank { "none" }})")
-                if (store.loadConfig().serviceEnabled) {
-                    status.value = ConnectionStatus.CONNECTING
-                    statusDetail.value = "Reconnecting..."
+                    backoffMs = 2_000L
+                    status.value = ConnectionStatus.CONNECTED
+                    statusDetail.value = "Connected"
                     refreshServiceNotification()
-                    scheduleConnect(immediate = false)
+                    EventLogStore.log("WS", "Connected to relay")
                 }
-            }
-        })
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (text == "pong") return
+                    try {
+                        val wake = ProtocolJson.codec.decodeFromString<WakeMessage>(text)
+                        if (wake.type == "unlock_wake" && wake.sessionId.isNotBlank()) {
+                            handleWake(wake)
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    synchronized(wsLock) {
+                        if (webSocket !== activeWs) return
+                        activeWs = null
+                    }
+                    val code = response?.code
+                    val reason = t.message ?: t.javaClass.simpleName
+                    EventLogStore.log("WS", "Failure (http=${code ?: "none"}): $reason")
+                    status.value = if (!hasInternet()) ConnectionStatus.OFFLINE else ConnectionStatus.ERROR
+                    statusDetail.value = when {
+                        code == 401 -> "Unauthorized (check secret)"
+                        !hasInternet() -> "Offline (paused)"
+                        else -> "Disconnected, retrying..."
+                    }
+                    refreshServiceNotification()
+                    if (code != 401 && store.loadConfig().serviceEnabled) {
+                        scheduleConnect(immediate = false)
+                    }
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    synchronized(wsLock) {
+                        if (webSocket !== activeWs) return
+                        activeWs = null
+                    }
+                    EventLogStore.log("WS", "Closed (code=$code, reason=${reason.ifBlank { "none" }})")
+                    if (store.loadConfig().serviceEnabled) {
+                        status.value = ConnectionStatus.CONNECTING
+                        statusDetail.value = "Reconnecting..."
+                        refreshServiceNotification()
+                        scheduleConnect(immediate = false)
+                    }
+                }
+            })
+        }
     }
 
     fun handleWake(wake: WakeMessage) {
         EventLogStore.log("WS", "Unlock wake received (sid=${wake.sessionId.take(8)}...)")
         scope.launch {
-            UnlockPromptLauncher.withPartialWakeLock(applicationContext, "blowunlock:ws_wake", 15_000L) {
+            UnlockPromptLauncher.withPartialWakeLock(applicationContext, "blowunlock:ws_wake", 10_000L) {
                 try {
                     val session = sessionClient.openUnlockSession(wake) { deviceId ->
                         val pc = store.findByDeviceId(deviceId) ?: return@openUnlockSession null

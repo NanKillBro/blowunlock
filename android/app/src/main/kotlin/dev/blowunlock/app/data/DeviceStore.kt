@@ -69,6 +69,8 @@ class DeviceStore(
 
     fun getVpsUrl(): String = prefs.getString(KEY_VPS_URL, "") ?: ""
 
+    fun isServiceEnabled(): Boolean = prefs.getBoolean(KEY_SERVICE_ENABLED, false)
+
     fun loadConfig(): ServerConfig {
         val url = prefs.getString(KEY_VPS_URL, "") ?: ""
         val ct = prefs.getString(KEY_ADMIN_CT, null)

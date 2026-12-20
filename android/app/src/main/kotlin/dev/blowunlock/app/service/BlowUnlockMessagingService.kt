@@ -183,6 +183,10 @@ object FcmRegistrar {
 
 class BlowUnlockMessagingService : FirebaseMessagingService() {
 
+    companion object {
+        private const val STALE_FCM_WAKE_MAX_AGE_MS = 20_000L
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sessionClient = RelaySessionClient()
 
@@ -214,6 +218,18 @@ class BlowUnlockMessagingService : FirebaseMessagingService() {
             return
         }
 
+        val sentTime = message.sentTime
+        if (sentTime > 0L) {
+            val ageMs = System.currentTimeMillis() - sentTime
+            if (ageMs > STALE_FCM_WAKE_MAX_AGE_MS) {
+                EventLogStore.log(
+                    "FCM",
+                    "Ignored stale unlock wake (sid=${sessionId.take(8)}..., age=${ageMs / 1000}s)"
+                )
+                return
+            }
+        }
+
         val store = DeviceStore(applicationContext)
         val vpsUrl = store.getVpsUrl()
         if (vpsUrl.isBlank()) {
@@ -233,7 +249,7 @@ class BlowUnlockMessagingService : FirebaseMessagingService() {
 
         // Run synchronously on Firebase's background worker thread while holding a bounded
         // PARTIAL_WAKE_LOCK so the kernel cannot suspend the CPU mid-handshake when unplugged.
-        UnlockPromptLauncher.withPartialWakeLock(applicationContext, "blowunlock:fcm_wake", 15_000L) {
+        UnlockPromptLauncher.withPartialWakeLock(applicationContext, "blowunlock:fcm_wake", 10_000L) {
             runBlocking {
                 try {
                     val session = sessionClient.openUnlockSession(wake) { deviceId ->

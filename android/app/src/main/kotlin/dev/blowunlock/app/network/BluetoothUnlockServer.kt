@@ -13,6 +13,7 @@ import android.os.Build
 import androidx.core.content.ContextCompat
 import dev.blowunlock.app.data.DeviceStore
 import dev.blowunlock.app.data.EventLogStore
+import dev.blowunlock.app.service.UnlockPromptLauncher
 import dev.blowunlock.protocol.FramedPacket
 import dev.blowunlock.protocol.PacketCryptError
 import dev.blowunlock.protocol.PacketFraming
@@ -124,7 +125,9 @@ class BluetoothUnlockServer(
                         break
                     }
                     launch(Dispatchers.IO) {
-                        handleClient(client)
+                        UnlockPromptLauncher.withPartialWakeLock(context, "blowunlock:bt_wake", 15_000L) {
+                            handleClient(client)
+                        }
                     }
                 }
             } catch (e: SecurityException) {

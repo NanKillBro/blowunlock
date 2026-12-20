@@ -410,14 +410,16 @@ class RelayWakeService : Service() {
     fun handleWake(wake: WakeMessage) {
         EventLogStore.log("WS", "Unlock wake received (sid=${wake.sessionId.take(8)}...)")
         scope.launch {
-            try {
-                val session = sessionClient.openUnlockSession(wake) { deviceId ->
-                    val pc = store.findByDeviceId(deviceId) ?: return@openUnlockSession null
-                    store.decryptEncryptionKey(pc)
+            UnlockPromptLauncher.withPartialWakeLock(applicationContext, "blowunlock:ws_wake", 15_000L) {
+                try {
+                    val session = sessionClient.openUnlockSession(wake) { deviceId ->
+                        val pc = store.findByDeviceId(deviceId) ?: return@openUnlockSession null
+                        store.decryptEncryptionKey(pc)
+                    }
+                    UnlockPromptLauncher.present(applicationContext, store, session)
+                } catch (e: Exception) {
+                    EventLogStore.log("WS", "Unlock session failed: ${e.message ?: e.javaClass.simpleName}")
                 }
-                UnlockPromptLauncher.present(applicationContext, store, session)
-            } catch (e: Exception) {
-                EventLogStore.log("WS", "Unlock session failed: ${e.message ?: e.javaClass.simpleName}")
             }
         }
     }

@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -230,15 +231,19 @@ class BlowUnlockMessagingService : FirebaseMessagingService() {
             joinToken = joinToken
         )
 
-        scope.launch {
-            try {
-                val session = sessionClient.openUnlockSession(wake) { deviceId ->
-                    val pc = store.findByDeviceId(deviceId) ?: return@openUnlockSession null
-                    store.decryptEncryptionKey(pc)
+        // Run synchronously on Firebase's background worker thread while holding a bounded
+        // PARTIAL_WAKE_LOCK so the kernel cannot suspend the CPU mid-handshake when unplugged.
+        UnlockPromptLauncher.withPartialWakeLock(applicationContext, "blowunlock:fcm_wake", 15_000L) {
+            runBlocking {
+                try {
+                    val session = sessionClient.openUnlockSession(wake) { deviceId ->
+                        val pc = store.findByDeviceId(deviceId) ?: return@openUnlockSession null
+                        store.decryptEncryptionKey(pc)
+                    }
+                    UnlockPromptLauncher.present(applicationContext, store, session)
+                } catch (e: Exception) {
+                    EventLogStore.log("FCM", "Unlock session failed: ${e.message ?: e.javaClass.simpleName}")
                 }
-                UnlockPromptLauncher.present(applicationContext, store, session)
-            } catch (e: Exception) {
-                EventLogStore.log("FCM", "Unlock session failed: ${e.message ?: e.javaClass.simpleName}")
             }
         }
     }

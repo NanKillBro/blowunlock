@@ -63,6 +63,53 @@ object UnlockPromptLauncher {
     const val NOTIF_PROMPT_ID = 102
 
     private val prepScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val handoffLock = Any()
+    private var handoffWakeLock: PowerManager.WakeLock? = null
+
+    inline fun <T> withPartialWakeLock(
+        context: Context,
+        tag: String,
+        timeoutMs: Long = 15_000L,
+        block: () -> T
+    ): T {
+        val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, tag).apply {
+            setReferenceCounted(false)
+            acquire(timeoutMs)
+        }
+        return try {
+            block()
+        } finally {
+            try {
+                if (wl.isHeld) wl.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun acquirePromptHandoffWakeLock(context: Context) {
+        synchronized(handoffLock) {
+            try {
+                handoffWakeLock?.let { if (it.isHeld) it.release() }
+            } catch (_: Exception) {
+            }
+            val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+            handoffWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "blowunlock:prompt_handoff").apply {
+                setReferenceCounted(false)
+                acquire(4_000L)
+            }
+        }
+    }
+
+    fun releasePromptHandoffWakeLock() {
+        synchronized(handoffLock) {
+            try {
+                handoffWakeLock?.let { if (it.isHeld) it.release() }
+            } catch (_: Exception) {
+            }
+            handoffWakeLock = null
+        }
+    }
 
     fun ensurePromptChannel(context: Context) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -123,6 +170,9 @@ object UnlockPromptLauncher {
             .setFullScreenIntent(pending, true)
             .setContentIntent(pending)
             .build()
+
+        // Keep the CPU awake across the async NotificationManager -> SystemUI fullScreenIntent -> Activity handoff.
+        acquirePromptHandoffWakeLock(context)
 
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIF_PROMPT_ID, notif)

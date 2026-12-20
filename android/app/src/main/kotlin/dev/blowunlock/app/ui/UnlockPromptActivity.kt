@@ -37,6 +37,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
 import dev.blowunlock.app.data.DeviceStore
 import dev.blowunlock.app.data.EventLogStore
 import dev.blowunlock.app.network.ActiveUnlockSession
@@ -45,8 +47,11 @@ import dev.blowunlock.app.service.PendingUnlockRegistry
 import dev.blowunlock.app.service.UnlockPromptLauncher
 import dev.blowunlock.app.ui.theme.BlowUnlockTheme
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import javax.crypto.Cipher
 
 class UnlockPromptActivity : AppCompatActivity() {
 
@@ -61,6 +66,7 @@ class UnlockPromptActivity : AppCompatActivity() {
     private lateinit var store: DeviceStore
     private var session: ActiveUnlockSession? = null
     private var responded = false
+    private var pendingAuthCipher: Cipher? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -84,12 +90,17 @@ class UnlockPromptActivity : AppCompatActivity() {
         val pcOS = intent.getStringExtra(EXTRA_PC_OS).orEmpty()
         val transport = intent.getStringExtra(EXTRA_TRANSPORT).orEmpty().ifBlank { "Cloud" }
 
-        val active = PendingUnlockRegistry.take(sessionId)
-        if (active == null) {
+        val pending = PendingUnlockRegistry.take(sessionId)
+        if (pending == null) {
             finish()
             return
         }
+        val active = pending.session
         session = active
+
+        // Kick off biometric prompt immediately (awaiting the pre-warmed StrongBox cipher)
+        // so SystemUI starts animating in parallel with Compose first-frame layout.
+        triggerBiometric(pending.preparedCipher)
 
         setContent {
             BlowUnlockTheme {
@@ -104,8 +115,15 @@ class UnlockPromptActivity : AppCompatActivity() {
                 )
             }
         }
+    }
 
-        triggerBiometric()
+    override fun onResumeFragments() {
+        super.onResumeFragments()
+        val cipher = pendingAuthCipher ?: return
+        pendingAuthCipher = null
+        if (!isFinishing && !isDestroyed && !responded) {
+            launchBiometricPrompt(cipher)
+        }
     }
 
     override fun onDestroy() {
@@ -124,7 +142,7 @@ class UnlockPromptActivity : AppCompatActivity() {
         nm.cancel(UnlockPromptLauncher.NOTIF_PROMPT_ID)
     }
 
-    private fun triggerBiometric() {
+    private fun triggerBiometric(preparedCipher: Deferred<Result<Cipher>>? = null) {
         val active = session ?: return
         val pc = store.findByDeviceId(active.deviceId)
         if (pc == null) {
@@ -140,10 +158,30 @@ class UnlockPromptActivity : AppCompatActivity() {
             return
         }
 
-        val cipher = try {
-            vault.createBiometricUnsealCipher(pc.deviceId, pc.pwKeyIv)
-        } catch (e: Exception) {
-            Toast.makeText(this, e.message ?: "Key invalidated; re-pair PC", Toast.LENGTH_LONG).show()
+        lifecycleScope.launch {
+            val cipherResult = preparedCipher?.await() ?: withContext(Dispatchers.IO) {
+                runCatching { vault.createBiometricUnsealCipher(pc.deviceId, pc.pwKeyIv) }
+            }
+            if (isFinishing || isDestroyed || responded) return@launch
+
+            val cipher = cipherResult.getOrElse { e ->
+                Toast.makeText(this@UnlockPromptActivity, e.message ?: "Key invalidated; re-pair PC", Toast.LENGTH_LONG).show()
+                rejectAndFinish("NOT_PAIRED")
+                return@launch
+            }
+
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !supportFragmentManager.isStateSaved) {
+                launchBiometricPrompt(cipher)
+            } else {
+                pendingAuthCipher = cipher
+            }
+        }
+    }
+
+    private fun launchBiometricPrompt(cipher: Cipher) {
+        val active = session ?: return
+        val pc = store.findByDeviceId(active.deviceId)
+        if (pc == null) {
             rejectAndFinish("NOT_PAIRED")
             return
         }
@@ -186,6 +224,7 @@ class UnlockPromptActivity : AppCompatActivity() {
             .setTitle("Unlock ${pc.pcName}")
             .setSubtitle("${active.user} • ${active.program}")
             .setNegativeButtonText("Deny")
+            .setConfirmationRequired(false)
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .build()
 

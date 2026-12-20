@@ -1,20 +1,34 @@
 package dev.blowunlock.app.service
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import dev.blowunlock.app.data.DeviceStore
 import dev.blowunlock.app.data.EventLogStore
 import dev.blowunlock.app.network.ActiveUnlockSession
+import dev.blowunlock.app.security.SecureKeyVault
 import dev.blowunlock.app.ui.UnlockPromptActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import java.util.concurrent.ConcurrentHashMap
+import javax.crypto.Cipher
+
+data class PendingUnlockPrompt(
+    val session: ActiveUnlockSession,
+    val preparedCipher: Deferred<Result<Cipher>>?
+)
 
 object PendingUnlockRegistry {
-    private val sessions = ConcurrentHashMap<String, ActiveUnlockSession>()
+    private val prompts = ConcurrentHashMap<String, PendingUnlockPrompt>()
     private val activeDevices = ConcurrentHashMap<String, Long>()
 
     fun tryClaimDevice(deviceId: String): Boolean {
@@ -35,18 +49,20 @@ object PendingUnlockRegistry {
         activeDevices.remove(deviceId)
     }
 
-    fun put(session: ActiveUnlockSession) {
-        sessions[session.sessionId] = session
+    fun put(session: ActiveUnlockSession, preparedCipher: Deferred<Result<Cipher>>? = null) {
+        prompts[session.sessionId] = PendingUnlockPrompt(session, preparedCipher)
     }
 
-    fun take(sessionId: String): ActiveUnlockSession? = sessions.remove(sessionId)
+    fun take(sessionId: String): PendingUnlockPrompt? = prompts.remove(sessionId)
 
-    fun peek(sessionId: String): ActiveUnlockSession? = sessions[sessionId]
+    fun peek(sessionId: String): ActiveUnlockSession? = prompts[sessionId]?.session
 }
 
 object UnlockPromptLauncher {
     const val CHANNEL_PROMPT = "blowunlock_prompt"
     const val NOTIF_PROMPT_ID = 102
+
+    private val prepScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     fun ensurePromptChannel(context: Context) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -70,12 +86,20 @@ object UnlockPromptLauncher {
             return
         }
 
-        EventLogStore.log("UNLOCK", "Prompting for $pcName (${session.user} / ${session.program}) via ${session.transportName}")
-        PendingUnlockRegistry.put(session)
+        // Pre-initialize the StrongBox/KeyStore Cipher in parallel with screen wake and Activity launch.
+        val preparedCipher = pc?.let { matchedPc ->
+            prepScope.async {
+                runCatching {
+                    SecureKeyVault().createBiometricUnsealCipher(matchedPc.deviceId, matchedPc.pwKeyIv)
+                }
+            }
+        }
+
+        PendingUnlockRegistry.put(session, preparedCipher)
         ensurePromptChannel(context)
 
         val intent = Intent(context, UnlockPromptActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(UnlockPromptActivity.EXTRA_SESSION_ID, session.sessionId)
             putExtra(UnlockPromptActivity.EXTRA_PC_NAME, pcName)
             putExtra(UnlockPromptActivity.EXTRA_PC_OS, pc?.pcOS ?: "")
@@ -103,9 +127,17 @@ object UnlockPromptLauncher {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIF_PROMPT_ID, notif)
 
-        try {
-            context.startActivity(intent)
-        } catch (_: Exception) {
+        // When locked or screen-off, fullScreenIntent launches UnlockPromptActivity directly;
+        // calling startActivity() too causes a duplicate launch / BAL denial on Android 15+.
+        val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        if (pm.isInteractive && !km.isKeyguardLocked) {
+            try {
+                context.startActivity(intent)
+            } catch (_: Exception) {
+            }
         }
+
+        EventLogStore.log("UNLOCK", "Prompting for $pcName (${session.user} / ${session.program}) via ${session.transportName}")
     }
 }

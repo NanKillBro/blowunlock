@@ -214,13 +214,13 @@ class BlowUnlockMessagingService : FirebaseMessagingService() {
         }
 
         val store = DeviceStore(applicationContext)
-        val cfg = store.loadConfig()
-        if (cfg.vpsUrl.isBlank()) {
+        val vpsUrl = store.getVpsUrl()
+        if (vpsUrl.isBlank()) {
             EventLogStore.log("FCM", "Ignored wake: VPS URL not configured")
             return
         }
         val relayUrl = data["relayUrl"]?.takeIf { it.isNotBlank() }
-            ?: RelaySessionClient.deriveRelayUrl(cfg.vpsUrl)
+            ?: RelaySessionClient.deriveRelayUrl(vpsUrl)
 
         EventLogStore.log("FCM", "High-priority unlock wake received (sid=${sessionId.take(8)}...)")
         val wake = WakeMessage(

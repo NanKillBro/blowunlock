@@ -108,11 +108,7 @@ class ActiveUnlockSession(
 }
 
 class RelaySessionClient(
-    private val http: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(10, TimeUnit.SECONDS)
-        .build()
+    private val http: OkHttpClient = sharedHttpClient
 ) {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
@@ -390,6 +386,14 @@ class RelaySessionClient(
     }
 
     companion object {
+        val sharedHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(25, TimeUnit.SECONDS)
+                .writeTimeout(10, TimeUnit.SECONDS)
+                .build()
+        }
+
         fun deriveRelayUrl(vpsUrl: String): String {
             val wsBase = vpsUrl.trim()
                 .replaceFirst("https://", "wss://", ignoreCase = true)

@@ -1,0 +1,29 @@
+# Secrets & local env
+.env
+*.jks
+*.keystore
+google-services.json
+local.properties
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/*/build/
+android/.idea/
+*.iml
+*.apk
+*.aab
+
+# Go
+relay/bin/
+relay/data/
+*.db
+
+# C++ / desktop builds
+desktop-patch/build/
+desktop-patch/pcbu-desktop/
+
+# OS / editor
+.DS_Store
+*.swp
+*~

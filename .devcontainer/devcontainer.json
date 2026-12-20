@@ -1,0 +1,22 @@
+{
+  "name": "BlowUnlock Dev Container",
+  "build": {
+    "dockerfile": "../docker/android-builder.Dockerfile",
+    "context": ".."
+  },
+  "workspaceFolder": "/workspace",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind",
+  "mounts": [
+    "source=blowunlock-gradle-cache,target=/root/.gradle,type=volume"
+  ],
+  "remoteUser": "root",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "fwcd.kotlin",
+        "golang.go",
+        "ms-azuretools.vscode-docker"
+      ]
+    }
+  }
+}

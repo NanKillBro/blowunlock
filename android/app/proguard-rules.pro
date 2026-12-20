@@ -1,0 +1,2 @@
+-keep class dev.blowunlock.protocol.** { *; }
+-keep class dev.blowunlock.app.data.** { *; }

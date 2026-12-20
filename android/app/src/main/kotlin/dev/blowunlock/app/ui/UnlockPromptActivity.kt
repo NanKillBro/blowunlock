@@ -1,0 +1,286 @@
+package dev.blowunlock.app.ui
+
+import android.app.NotificationManager
+import android.content.Context
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowManager
+import android.widget.Toast
+import androidx.activity.compose.setContent
+import androidx.appcompat.app.AppCompatActivity
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Fingerprint
+import androidx.compose.material3.Button
+import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import dev.blowunlock.app.data.DeviceStore
+import dev.blowunlock.app.network.ActiveUnlockSession
+import dev.blowunlock.app.security.SecureKeyVault
+import dev.blowunlock.app.service.PendingUnlockRegistry
+import dev.blowunlock.app.ui.theme.BlowUnlockTheme
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+
+class UnlockPromptActivity : AppCompatActivity() {
+
+    companion object {
+        const val EXTRA_SESSION_ID = "session_id"
+        const val EXTRA_PC_NAME = "pc_name"
+        const val EXTRA_PC_OS = "pc_os"
+    }
+
+    private val vault = SecureKeyVault()
+    private lateinit var store: DeviceStore
+    private var session: ActiveUnlockSession? = null
+    private var responded = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        } else {
+            @Suppress("DEPRECATION")
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            )
+        }
+
+        store = DeviceStore(applicationContext, vault)
+        val sessionId = intent.getStringExtra(EXTRA_SESSION_ID).orEmpty()
+        val pcName = intent.getStringExtra(EXTRA_PC_NAME).orEmpty().ifBlank { "PC" }
+        val pcOS = intent.getStringExtra(EXTRA_PC_OS).orEmpty()
+
+        val active = PendingUnlockRegistry.take(sessionId)
+        if (active == null) {
+            finish()
+            return
+        }
+        session = active
+
+        setContent {
+            BlowUnlockTheme {
+                UnlockPromptScreen(
+                    pcName = pcName,
+                    pcOS = pcOS,
+                    user = active.user,
+                    program = active.program,
+                    onApprove = { triggerBiometric() },
+                    onDeny = { rejectAndFinish("CANCEL") }
+                )
+            }
+        }
+
+        triggerBiometric()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (!responded) {
+            session?.let { s ->
+                CoroutineScope(Dispatchers.IO).launch { s.sendError("CANCEL") }
+            }
+        }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.cancel(102)
+    }
+
+    private fun triggerBiometric() {
+        val active = session ?: return
+        val pc = store.findByDeviceId(active.deviceId)
+        if (pc == null) {
+            rejectAndFinish("NOT_PAIRED")
+            return
+        }
+
+        val canAuth = BiometricManager.from(this)
+            .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+        if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
+            Toast.makeText(this, "Strong biometric authentication unavailable", Toast.LENGTH_LONG).show()
+            rejectAndFinish("APP_ERROR")
+            return
+        }
+
+        val cipher = try {
+            vault.createBiometricUnsealCipher(pc.deviceId, pc.pwKeyIv)
+        } catch (e: Exception) {
+            Toast.makeText(this, e.message ?: "Key invalidated; re-pair PC", Toast.LENGTH_LONG).show()
+            rejectAndFinish("NOT_PAIRED")
+            return
+        }
+
+        val prompt = BiometricPrompt(
+            this,
+            ContextCompat.getMainExecutor(this),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    val authedCipher = result.cryptoObject?.cipher
+                    if (authedCipher == null) {
+                        rejectAndFinish("APP_ERROR")
+                        return
+                    }
+                    responded = true
+                    CoroutineScope(Dispatchers.IO).launch {
+                        try {
+                            val pwKey = vault.finishBiometricUnseal(authedCipher, pc.pwKeyCt)
+                            active.sendApproval(pwKey)
+                        } catch (_: Exception) {
+                            active.sendError("APP_ERROR")
+                        }
+                        runOnUiThread { finish() }
+                    }
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    if (errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
+                        errorCode == BiometricPrompt.ERROR_USER_CANCELED
+                    ) {
+                        rejectAndFinish("CANCEL")
+                    }
+                }
+            }
+        )
+
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Unlock ${pc.pcName}")
+            .setSubtitle("${active.user} • ${active.program}")
+            .setNegativeButtonText("Deny")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .build()
+
+        prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
+    }
+
+    private fun rejectAndFinish(code: String) {
+        if (responded) return
+        responded = true
+        val active = session
+        CoroutineScope(Dispatchers.IO).launch {
+            active?.sendError(code)
+            runOnUiThread { finish() }
+        }
+    }
+}
+
+@Composable
+private fun UnlockPromptScreen(
+    pcName: String,
+    pcOS: String,
+    user: String,
+    program: String,
+    onApprove: () -> Unit,
+    onDeny: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.surface
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Fingerprint,
+                        contentDescription = null,
+                        modifier = Modifier.size(56.dp),
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "Unlock $pcName?",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center
+                    )
+                    if (pcOS.isNotBlank()) {
+                        Text(
+                            text = pcOS,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "User: $user",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            Text(
+                                text = "Program: $program",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onDeny,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Filled.Close, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.size(6.dp))
+                            Text("Deny")
+                        }
+                        Button(
+                            onClick = onApprove,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Filled.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.size(6.dp))
+                            Text("Verify")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

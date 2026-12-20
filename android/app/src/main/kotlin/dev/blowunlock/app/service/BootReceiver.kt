@@ -5,14 +5,19 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
 import dev.blowunlock.app.data.DeviceStore
+import dev.blowunlock.app.data.EventLogStore
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+        EventLogStore.init(context.applicationContext)
         val cfg = DeviceStore(context.applicationContext).loadConfig()
-        if (cfg.serviceEnabled && cfg.vpsUrl.isNotBlank() && cfg.adminSecret.isNotBlank()) {
+        val needsWs = cfg.serviceEnabled && cfg.vpsUrl.isNotBlank() && cfg.adminSecret.isNotBlank()
+        val needsBt = cfg.btFallbackEnabled
+        if (needsWs || needsBt) {
+            EventLogStore.log("SYS", "Boot completed -> starting service (ws=$needsWs, bt=$needsBt)")
             val svc = Intent(context, RelayWakeService::class.java).apply {
-                action = RelayWakeService.ACTION_START
+                action = RelayWakeService.ACTION_SYNC
             }
             ContextCompat.startForegroundService(context, svc)
         }

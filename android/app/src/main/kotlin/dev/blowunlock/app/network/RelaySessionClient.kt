@@ -44,6 +44,25 @@ data class PairingDraft(
     val passwordKey: String
 )
 
+interface UnlockTransport {
+    val transportName: String
+    fun sendFrame(frame: ByteArray)
+    fun close(reason: String)
+}
+
+class WebSocketUnlockTransport(
+    private val ws: WebSocket,
+    override val transportName: String = "Cloud"
+) : UnlockTransport {
+    override fun sendFrame(frame: ByteArray) {
+        ws.send(frame.toByteString())
+    }
+
+    override fun close(reason: String) {
+        ws.close(1000, reason)
+    }
+}
+
 class ActiveUnlockSession(
     val sessionId: String,
     val deviceId: String,
@@ -51,8 +70,10 @@ class ActiveUnlockSession(
     val program: String,
     val unlockToken: String,
     val encryptionKey: String,
-    private val ws: WebSocket
+    private val transport: UnlockTransport
 ) {
+    val transportName: String get() = transport.transportName
+
     fun sendApproval(passwordKey: String) {
         val innerJson = ProtocolJson.codec.encodeToString(
             PacketUnlockResponseData(unlockToken = unlockToken, passwordKey = passwordKey)
@@ -65,8 +86,8 @@ class ActiveUnlockSession(
             PacketFraming.PACKET_ID_UNLOCK_RESPONSE,
             respJson.toByteArray(Charsets.UTF_8)
         )
-        ws.send(frame.toByteString())
-        ws.close(1000, "done")
+        transport.sendFrame(frame)
+        transport.close("done")
     }
 
     fun sendError(errorCode: String = "CANCEL") {
@@ -77,12 +98,12 @@ class ActiveUnlockSession(
             PacketFraming.PACKET_ID_UNLOCK_RESPONSE,
             respJson.toByteArray(Charsets.UTF_8)
         )
-        ws.send(frame.toByteString())
-        ws.close(1000, errorCode)
+        transport.sendFrame(frame)
+        transport.close(errorCode)
     }
 
     fun close() {
-        ws.close(1000, "closed")
+        transport.close("closed")
     }
 }
 
@@ -296,7 +317,7 @@ class RelaySessionClient(
                 program = inner.program,
                 unlockToken = inner.unlockToken,
                 encryptionKey = encKey,
-                ws = ws
+                transport = WebSocketUnlockTransport(ws, "Cloud")
             )
         } catch (e: Exception) {
             ws.close(1000, "abort")
@@ -317,6 +338,64 @@ class RelaySessionClient(
                 http.newCall(req).execute().close()
             } catch (_: Exception) {
             }
+        }
+    }
+
+    suspend fun registerFcmToken(
+        vpsUrl: String,
+        adminSecret: String,
+        phoneId: String,
+        fcmToken: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (vpsUrl.isBlank() || adminSecret.isBlank() || phoneId.isBlank() || fcmToken.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Missing VPS config or FCM token"))
+        }
+        val payload = ProtocolJson.codec.encodeToString(
+            mapOf("phoneId" to phoneId, "fcmToken" to fcmToken)
+        )
+        val req = Request.Builder()
+            .url("${vpsUrl.trimEnd('/')}/api/phone/fcm/register")
+            .header("Authorization", "Bearer $adminSecret")
+            .post(payload.toRequestBody(jsonMedia))
+            .build()
+        try {
+            http.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    Result.success(Unit)
+                } else if (resp.code == 501) {
+                    Result.failure(IllegalStateException("VPS relay does not have FCM credentials configured (HTTP 501)"))
+                } else {
+                    Result.failure(IllegalStateException("FCM register failed (HTTP ${resp.code})"))
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun unregisterFcmToken(vpsUrl: String, adminSecret: String, phoneId: String) {
+        withContext(Dispatchers.IO) {
+            if (vpsUrl.isBlank() || adminSecret.isBlank() || phoneId.isBlank()) return@withContext
+            val payload = ProtocolJson.codec.encodeToString(mapOf("phoneId" to phoneId))
+            val req = Request.Builder()
+                .url("${vpsUrl.trimEnd('/')}/api/phone/fcm/unregister")
+                .header("Authorization", "Bearer $adminSecret")
+                .post(payload.toRequestBody(jsonMedia))
+                .build()
+            try {
+                http.newCall(req).execute().close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    companion object {
+        fun deriveRelayUrl(vpsUrl: String): String {
+            val wsBase = vpsUrl.trim()
+                .replaceFirst("https://", "wss://", ignoreCase = true)
+                .replaceFirst("http://", "ws://", ignoreCase = true)
+                .trimEnd('/')
+            return "$wsBase/relay"
         }
     }
 

@@ -16,6 +16,7 @@ else
 fi
 
 git -C "$SRC_DIR" apply "$ROOT_DIR/desktop-patch/custom-cloud-url.patch"
+git -C "$SRC_DIR" apply "$ROOT_DIR/desktop-patch/bt-fallback.patch"
 
 docker build -t blowunlock-pcbu-cli-builder \
   -f "$SRC_DIR/pkg/linux/Dockerfile_cli" \

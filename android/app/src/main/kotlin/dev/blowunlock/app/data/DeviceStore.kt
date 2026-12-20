@@ -26,7 +26,10 @@ data class ServerConfig(
     val vpsUrl: String,
     val adminSecret: String,
     val phoneId: String,
-    val serviceEnabled: Boolean
+    val serviceEnabled: Boolean,
+    val btFallbackEnabled: Boolean,
+    val fcmEnabled: Boolean,
+    val fcmToken: String
 )
 
 class DeviceStore(
@@ -42,6 +45,9 @@ class DeviceStore(
         private const val KEY_ADMIN_IV = "admin_iv"
         private const val KEY_PHONE_ID = "phone_id"
         private const val KEY_SERVICE_ENABLED = "service_enabled"
+        private const val KEY_BT_FALLBACK_ENABLED = "bt_fallback_enabled"
+        private const val KEY_FCM_ENABLED = "fcm_enabled"
+        private const val KEY_FCM_TOKEN = "fcm_token"
         private const val KEY_DEVICES = "paired_pcs"
     }
 
@@ -65,7 +71,10 @@ class DeviceStore(
             vpsUrl = url,
             adminSecret = secret,
             phoneId = getOrCreatePhoneId(),
-            serviceEnabled = prefs.getBoolean(KEY_SERVICE_ENABLED, false)
+            serviceEnabled = prefs.getBoolean(KEY_SERVICE_ENABLED, false),
+            btFallbackEnabled = prefs.getBoolean(KEY_BT_FALLBACK_ENABLED, false),
+            fcmEnabled = prefs.getBoolean(KEY_FCM_ENABLED, false),
+            fcmToken = prefs.getString(KEY_FCM_TOKEN, "") ?: ""
         )
     }
 
@@ -84,6 +93,18 @@ class DeviceStore(
 
     fun setServiceEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_SERVICE_ENABLED, enabled).apply()
+    }
+
+    fun setBtFallbackEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_BT_FALLBACK_ENABLED, enabled).apply()
+    }
+
+    fun setFcmEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_FCM_ENABLED, enabled).apply()
+    }
+
+    fun setFcmToken(token: String) {
+        prefs.edit().putString(KEY_FCM_TOKEN, token).apply()
     }
 
     fun getPairedPcs(): List<PairedPc> {

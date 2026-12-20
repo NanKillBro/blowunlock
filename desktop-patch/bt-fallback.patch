@@ -1,0 +1,287 @@
+diff --git a/cli/src/cli/Cli.cpp b/cli/src/cli/Cli.cpp
+index 4aca07f..976bc04 100644
+--- a/cli/src/cli/Cli.cpp
++++ b/cli/src/cli/Cli.cpp
+@@ -98,8 +98,10 @@ Pairing:
+     --skip-password-check             Pair even if the password can't be verified
+     --method <method>                 cloud, udp, tcp, bt or manual
+     --legacy                          Use legacy pairing (not with cloud)
+-    --bt-address <address>            Phone's Bluetooth address (implies bt)
++    --bt-address <address>            Phone's Bluetooth address (with bt, or as cloud fallback)
+   devices [list]                      List paired devices
++  devices set-bt <id> <mac>           Set Bluetooth fallback MAC on a paired device
++  devices clear-bt <id>               Clear Bluetooth fallback MAC on a paired device
+   devices remove <id> [--yes]         Remove a paired device (ID prefixes work)
+   test <id>                           Run an unlock test with a paired device
+ 
+diff --git a/cli/src/commands/DeviceCommands.cpp b/cli/src/commands/DeviceCommands.cpp
+index 022c87c..c93da31 100644
+--- a/cli/src/commands/DeviceCommands.cpp
++++ b/cli/src/commands/DeviceCommands.cpp
+@@ -1,8 +1,10 @@
+ #include "DeviceCommands.h"
+ 
+ #include <algorithm>
++#include <cctype>
+ #include <charconv>
+ #include <iostream>
++#include <regex>
+ #include <spdlog/spdlog.h>
+ 
+ #include "cli/CommandLine.h"
+@@ -25,14 +27,35 @@ int DeviceCommands::Devices(const std::vector<std::string> &args) {
+     size_t idWidth = 2;
+     for(const auto &device : devices)
+       idWidth = std::max(idWidth, device.id.size());
+-    std::cout << fmt::format("{:<{}} {:<24} {:<16} {:<12} {}", "ID", idWidth, "NAME", "USER", "METHOD", "SSH") << std::endl;
++    std::cout << fmt::format("{:<{}} {:<24} {:<16} {:<12} {:<19} {}", "ID", idWidth, "NAME", "USER", "METHOD", "BT", "SSH") << std::endl;
+     for(const auto &device : devices)
+-      std::cout << fmt::format("{:<{}} {:<24} {:<16} {:<12} {}", device.id, idWidth, StringUtils::Truncate(device.deviceName, 24),
++      std::cout << fmt::format("{:<{}} {:<24} {:<16} {:<12} {:<19} {}", device.id, idWidth, StringUtils::Truncate(device.deviceName, 24),
+                                StringUtils::Truncate(device.userName, 16), PairingMethodUtils::ToString(device.pairingMethod),
+-                               device.sshServers.size())
++                               device.bluetoothAddress.empty() ? "-" : device.bluetoothAddress, device.sshServers.size())
+                 << std::endl;
+     return 0;
+   }
++  if(action == "set-bt") {
++    cmd.ExpectArgs(3, 3);
++    auto device = FindDevice(cmd.GetArg(1));
++    auto btAddr = StringUtils::Trim(cmd.GetArg(2));
++    std::transform(btAddr.begin(), btAddr.end(), btAddr.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
++    static const std::regex macRe("^[0-9A-F]{2}(:[0-9A-F]{2}){5}$");
++    if(!std::regex_match(btAddr, macRe))
++      throw std::invalid_argument(fmt::format("Invalid Bluetooth MAC address '{}' (expected XX:XX:XX:XX:XX:XX).", btAddr));
++    device.bluetoothAddress = btAddr;
++    PairedDevicesStorage::AddDevice(device);
++    std::cout << fmt::format("Set Bluetooth fallback address for '{}' to {}.", device.deviceName, btAddr) << std::endl;
++    return 0;
++  }
++  if(action == "clear-bt") {
++    cmd.ExpectArgs(2, 2);
++    auto device = FindDevice(cmd.GetArg(1));
++    device.bluetoothAddress = "";
++    PairedDevicesStorage::AddDevice(device);
++    std::cout << fmt::format("Cleared Bluetooth fallback address for '{}'.", device.deviceName) << std::endl;
++    return 0;
++  }
+   if(action == "remove") {
+     cmd.ExpectArgs(2, 2);
+     auto device = FindDevice(cmd.GetArg(1));
+diff --git a/cli/src/commands/PairingCommand.cpp b/cli/src/commands/PairingCommand.cpp
+index 8d056cd..65262b7 100644
+--- a/cli/src/commands/PairingCommand.cpp
++++ b/cli/src/commands/PairingCommand.cpp
+@@ -1,9 +1,11 @@
+ #include "PairingCommand.h"
+ 
+ #include <algorithm>
++#include <cctype>
+ #include <condition_variable>
+ #include <iostream>
+ #include <mutex>
++#include <regex>
+ 
+ #include "installer/service/ServiceInstaller.h"
+ #include "pairing/PairingSession.h"
+@@ -19,8 +21,8 @@ int PairingCommand::Run(const std::vector<std::string> &args) {
+   if(cmd.HasFlag("--legacy") && cmd.GetOption("--method") == "cloud")
+     throw std::invalid_argument("--legacy can't be used with the cloud method.");
+   if(cmd.GetOption("--bt-address").has_value() && cmd.GetOption("--method").has_value() && cmd.GetOption("--method") != "bt" &&
+-     cmd.GetOption("--method") != "bluetooth")
+-    throw std::invalid_argument("--bt-address can only be used with --method bt.");
++     cmd.GetOption("--method") != "bluetooth" && cmd.GetOption("--method") != "cloud")
++    throw std::invalid_argument("--bt-address can only be used with --method bt or --method cloud.");
+   if(!ServiceInstaller::IsInstalled())
+     throw std::runtime_error(I18n::Get("error_pairing_not_installed"));
+ 
+@@ -52,6 +54,15 @@ int PairingCommand::Run(const std::vector<std::string> &args) {
+     device.address = data.btAddress;
+     if(!BluetoothHelper::PairDevice(device))
+       throw std::runtime_error(I18n::Get("error_bluetooth_pairing"));
++  } else if(data.method == PairingMethod::CLOUD) {
++    if(auto btAddr = cmd.GetOption("--bt-address")) {
++      auto normalized = btAddr.value();
++      std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
++      static const std::regex macRe("^[0-9A-F]{2}(:[0-9A-F]{2}){5}$");
++      if(!std::regex_match(normalized, macRe))
++        throw std::invalid_argument(fmt::format("Invalid Bluetooth MAC address '{}' (expected XX:XX:XX:XX:XX:XX).", normalized));
++      data.btAddress = normalized;
++    }
+   }
+ 
+   std::mutex mutex{};
+diff --git a/common/src/handler/UnlockHandler.cpp b/common/src/handler/UnlockHandler.cpp
+index 7baed14..3d41bd2 100644
+--- a/common/src/handler/UnlockHandler.cpp
++++ b/common/src/handler/UnlockHandler.cpp
+@@ -1,6 +1,7 @@
+ #include "UnlockHandler.h"
+ 
+ #include <algorithm>
++#include <memory>
+ 
+ #include "KeyScanner.h"
+ #include "connection/unlock/clients/BTUnlockClient.h"
+@@ -21,6 +22,149 @@
+ #define KEY_LEFTALT kVK_Option
+ #endif
+ 
++namespace {
++constexpr int64_t BT_FALLBACK_STAGGER_MS = 1500;
++
++bool IsFallbackEligible(UnlockState state) {
++  switch(state) {
++    case UnlockState::CLOUD_SERVER_UNREACHABLE:
++    case UnlockState::CLOUD_PHONE_UNREACHABLE:
++    case UnlockState::CONNECT_ERROR:
++    case UnlockState::TIMEOUT:
++    case UnlockState::CLOUD_RATE_LIMITED:
++    case UnlockState::START_ERROR:
++    case UnlockState::UNK_ERROR:
++      return true;
++    default:
++      return false;
++  }
++}
++
++class CloudBTFallbackClient : public BaseUnlockConnection {
++public:
++  explicit CloudBTFallbackClient(const PairedDevice &device) : BaseUnlockConnection(device) {}
++  ~CloudBTFallbackClient() override {
++    Stop();
++  }
++
++  bool Start() override {
++    if(m_IsRunning)
++      return true;
++
++    m_StopRequested = false;
++    m_IsRunning = true;
++    SetPhase(UnlockPhase::CLOUD_REQUESTING);
++    m_Cloud = std::make_unique<CloudUnlockClient>(m_PairedDevice);
++    m_Cloud->SetUnlockInfo(m_AuthUser, m_AuthProgram);
++    if(!m_Cloud->Start()) {
++      spdlog::warn("Cloud client failed to start; falling back to Bluetooth immediately.");
++      m_Cloud.reset();
++    }
++    m_AcceptThread = std::thread([this]() { RunLoop(); });
++    return true;
++  }
++
++  void Stop() override {
++    m_StopRequested = true;
++    m_IsRunning = false;
++    if(m_AcceptThread.joinable())
++      m_AcceptThread.join();
++  }
++
++private:
++  void RunLoop() {
++    auto startTime = Utils::GetCurrentTimeMs();
++    auto btStarted = false;
++    auto cloudFinal = m_Cloud ? UnlockState::UNKNOWN : UnlockState::START_ERROR;
++    auto btFinal = UnlockState::UNKNOWN;
++
++    while(!m_StopRequested) {
++      if(m_Cloud && cloudFinal == UnlockState::UNKNOWN) {
++        auto cs = m_Cloud->PollResult();
++        if(cs != UnlockState::UNKNOWN) {
++          cloudFinal = cs;
++          if(cs == UnlockState::SUCCESS) {
++            m_PairedDevice = m_Cloud->GetDevice();
++            m_ResponseData = m_Cloud->GetResponseData();
++            m_UnlockState = UnlockState::SUCCESS;
++            break;
++          }
++          if(!IsFallbackEligible(cs)) {
++            m_UnlockState = cs;
++            break;
++          }
++        }
++      }
++
++      if(!btStarted && !m_PairedDevice.bluetoothAddress.empty()) {
++        auto elapsed = Utils::GetCurrentTimeMs() - startTime;
++        auto cloudPhase = m_Cloud ? m_Cloud->GetPhase() : UnlockPhase::FINISHED;
++        auto cloudFailedFallback = (cloudFinal != UnlockState::UNKNOWN && IsFallbackEligible(cloudFinal));
++        auto cloudStalled = (elapsed >= BT_FALLBACK_STAGGER_MS && cloudPhase != UnlockPhase::PHONE_UNLOCKING);
++        if(cloudFailedFallback || cloudStalled) {
++          spdlog::info("Starting Bluetooth fallback ({})...", cloudFailedFallback ? "cloud unreachable" : "stagger timeout");
++          m_BT = std::make_unique<BTUnlockClient>(m_PairedDevice.bluetoothAddress, m_PairedDevice);
++          m_BT->SetUnlockInfo(m_AuthUser, m_AuthProgram);
++          btStarted = true;
++          if(!m_BT->Start()) {
++            btFinal = UnlockState::START_ERROR;
++            m_BT.reset();
++          }
++        }
++      }
++
++      if(btStarted && m_BT && btFinal == UnlockState::UNKNOWN) {
++        auto bs = m_BT->PollResult();
++        if(bs != UnlockState::UNKNOWN) {
++          btFinal = bs;
++          if(bs == UnlockState::SUCCESS) {
++            m_PairedDevice = m_BT->GetDevice();
++            m_ResponseData = m_BT->GetResponseData();
++            m_UnlockState = UnlockState::SUCCESS;
++            break;
++          }
++          if(bs == UnlockState::CANCELED) {
++            m_UnlockState = UnlockState::CANCELED;
++            break;
++          }
++        }
++      }
++
++      auto cloudPhase = m_Cloud ? m_Cloud->GetPhase() : UnlockPhase::FINISHED;
++      auto btPhase = m_BT ? m_BT->GetPhase() : UnlockPhase::FINISHED;
++      if(cloudPhase == UnlockPhase::PHONE_UNLOCKING || btPhase == UnlockPhase::PHONE_UNLOCKING) {
++        SetPhase(UnlockPhase::PHONE_UNLOCKING);
++      } else if(btStarted && cloudFinal != UnlockState::UNKNOWN && btFinal == UnlockState::UNKNOWN) {
++        SetPhase(UnlockPhase::CLIENT_CONNECTING);
++      } else if(cloudFinal == UnlockState::UNKNOWN && m_Cloud) {
++        SetPhase(cloudPhase);
++      }
++
++      if(cloudFinal != UnlockState::UNKNOWN && btStarted && btFinal != UnlockState::UNKNOWN) {
++        m_UnlockState = cloudFinal;
++        break;
++      }
++
++      std::this_thread::sleep_for(std::chrono::milliseconds(20));
++    }
++
++    if(m_Cloud) {
++      m_Cloud->Stop();
++      m_Cloud.reset();
++    }
++    if(m_BT) {
++      m_BT->Stop();
++      m_BT.reset();
++    }
++    m_IsRunning = false;
++  }
++
++  std::unique_ptr<CloudUnlockClient> m_Cloud{};
++  std::unique_ptr<BTUnlockClient> m_BT{};
++  std::atomic<bool> m_StopRequested{false};
++};
++} // namespace
++
+ UnlockHandler::UnlockHandler(const std::function<void(std::string)> &printMessage) {
+   m_PrintMessage = printMessage;
+ }
+@@ -80,7 +224,10 @@ UnlockResult UnlockHandler::GetResult(const std::string &authUser, const std::st
+         continue;
+       }
+       case PairingMethod::CLOUD:
+-        connection = new CloudUnlockClient(device);
++        if(!device.bluetoothAddress.empty())
++          connection = new CloudBTFallbackClient(device);
++        else
++          connection = new CloudUnlockClient(device);
+         break;
+       default: {
+         spdlog::error("Invalid pairing method.");

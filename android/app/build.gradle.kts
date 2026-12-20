@@ -68,4 +68,11 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:1.4.0")
     implementation("androidx.camera:camera-view:1.4.0")
     implementation("com.google.zxing:core:3.5.3")
+
+    // Optional FCM push wake (active only when android/app/google-services.json is present)
+    implementation("com.google.firebase:firebase-messaging:24.1.0")
+}
+
+if (file("google-services.json").exists()) {
+    apply(plugin = "com.google.gms.google-services")
 }

@@ -1,0 +1,162 @@
+package dev.blowunlock.app.service
+
+import android.content.Context
+import com.google.firebase.FirebaseApp
+import com.google.firebase.messaging.FirebaseMessaging
+import com.google.firebase.messaging.FirebaseMessagingService
+import com.google.firebase.messaging.RemoteMessage
+import dev.blowunlock.app.data.DeviceStore
+import dev.blowunlock.app.data.EventLogStore
+import dev.blowunlock.app.network.RelaySessionClient
+import dev.blowunlock.protocol.WakeMessage
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
+
+object FcmRegistrar {
+    private val _fcmStatus = MutableStateFlow("Not configured")
+    val fcmStatus: StateFlow<String> = _fcmStatus.asStateFlow()
+
+    fun isAvailable(context: Context): Boolean {
+        return try {
+            FirebaseApp.getApps(context.applicationContext).isNotEmpty()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    suspend fun fetchToken(context: Context): String? {
+        if (!isAvailable(context)) return null
+        return suspendCancellableCoroutine { cont ->
+            try {
+                FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
+                    if (task.isSuccessful) {
+                        cont.resume(task.result)
+                    } else {
+                        EventLogStore.log("FCM", "Token fetch failed: ${task.exception?.message ?: "unknown"}")
+                        cont.resume(null)
+                    }
+                }
+            } catch (e: Exception) {
+                EventLogStore.log("FCM", "Token fetch error: ${e.message}")
+                cont.resume(null)
+            }
+        }
+    }
+
+    suspend fun syncRegistration(
+        context: Context,
+        store: DeviceStore,
+        relayClient: RelaySessionClient
+    ): Result<Unit> {
+        EventLogStore.init(context)
+        if (!isAvailable(context)) {
+            _fcmStatus.value = "Not built with google-services.json"
+            return Result.failure(IllegalStateException("Firebase not initialized in this build"))
+        }
+        val cfg = store.loadConfig()
+        if (cfg.vpsUrl.isBlank() || cfg.adminSecret.isBlank()) {
+            _fcmStatus.value = "Set VPS URL & secret first"
+            return Result.failure(IllegalStateException("Missing VPS config"))
+        }
+        _fcmStatus.value = "Registering with VPS..."
+        val token = fetchToken(context)
+        if (token.isNullOrBlank()) {
+            _fcmStatus.value = "Failed getting FCM token"
+            return Result.failure(IllegalStateException("Could not obtain FCM token"))
+        }
+        store.setFcmToken(token)
+        val res = relayClient.registerFcmToken(cfg.vpsUrl, cfg.adminSecret, cfg.phoneId, token)
+        if (res.isSuccess) {
+            _fcmStatus.value = "Ready (registered with VPS)"
+            EventLogStore.log("FCM", "Registered FCM token with VPS")
+        } else {
+            val msg = res.exceptionOrNull()?.message ?: "Registration failed"
+            _fcmStatus.value = msg
+            EventLogStore.log("FCM", "VPS registration error: $msg")
+        }
+        return res
+    }
+
+    suspend fun unregister(
+        context: Context,
+        store: DeviceStore,
+        relayClient: RelaySessionClient
+    ) {
+        EventLogStore.init(context)
+        val cfg = store.loadConfig()
+        relayClient.unregisterFcmToken(cfg.vpsUrl, cfg.adminSecret, cfg.phoneId)
+        _fcmStatus.value = "Off"
+        EventLogStore.log("FCM", "Unregistered FCM wake from VPS")
+    }
+}
+
+class BlowUnlockMessagingService : FirebaseMessagingService() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val sessionClient = RelaySessionClient()
+
+    override fun onNewToken(token: String) {
+        EventLogStore.init(applicationContext)
+        val store = DeviceStore(applicationContext)
+        store.setFcmToken(token)
+        EventLogStore.log("FCM", "Received refreshed FCM token")
+        val cfg = store.loadConfig()
+        if (cfg.fcmEnabled && cfg.vpsUrl.isNotBlank() && cfg.adminSecret.isNotBlank()) {
+            scope.launch {
+                val res = sessionClient.registerFcmToken(cfg.vpsUrl, cfg.adminSecret, cfg.phoneId, token)
+                if (res.isSuccess) {
+                    EventLogStore.log("FCM", "Synced refreshed token with VPS")
+                } else {
+                    EventLogStore.log("FCM", "Failed syncing refreshed token: ${res.exceptionOrNull()?.message}")
+                }
+            }
+        }
+    }
+
+    override fun onMessageReceived(message: RemoteMessage) {
+        EventLogStore.init(applicationContext)
+        val data = message.data
+        val type = data["type"].orEmpty()
+        val sessionId = data["sessionId"].orEmpty()
+        val joinToken = data["joinToken"].orEmpty()
+        if (type != "unlock_wake" || sessionId.isBlank() || joinToken.isBlank()) {
+            return
+        }
+
+        val store = DeviceStore(applicationContext)
+        val cfg = store.loadConfig()
+        if (cfg.vpsUrl.isBlank()) {
+            EventLogStore.log("FCM", "Ignored wake: VPS URL not configured")
+            return
+        }
+        val relayUrl = data["relayUrl"]?.takeIf { it.isNotBlank() }
+            ?: RelaySessionClient.deriveRelayUrl(cfg.vpsUrl)
+
+        EventLogStore.log("FCM", "High-priority unlock wake received (sid=${sessionId.take(8)}...)")
+        val wake = WakeMessage(
+            type = type,
+            sessionId = sessionId,
+            relayUrl = relayUrl,
+            joinToken = joinToken
+        )
+
+        scope.launch {
+            try {
+                val session = sessionClient.openUnlockSession(wake) { deviceId ->
+                    val pc = store.findByDeviceId(deviceId) ?: return@openUnlockSession null
+                    store.decryptEncryptionKey(pc)
+                }
+                UnlockPromptLauncher.present(applicationContext, store, session)
+            } catch (e: Exception) {
+                EventLogStore.log("FCM", "Unlock session failed: ${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+    }
+}

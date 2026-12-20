@@ -38,9 +38,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import dev.blowunlock.app.data.DeviceStore
+import dev.blowunlock.app.data.EventLogStore
 import dev.blowunlock.app.network.ActiveUnlockSession
 import dev.blowunlock.app.security.SecureKeyVault
 import dev.blowunlock.app.service.PendingUnlockRegistry
+import dev.blowunlock.app.service.UnlockPromptLauncher
 import dev.blowunlock.app.ui.theme.BlowUnlockTheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -52,6 +54,7 @@ class UnlockPromptActivity : AppCompatActivity() {
         const val EXTRA_SESSION_ID = "session_id"
         const val EXTRA_PC_NAME = "pc_name"
         const val EXTRA_PC_OS = "pc_os"
+        const val EXTRA_TRANSPORT = "transport"
     }
 
     private val vault = SecureKeyVault()
@@ -74,10 +77,12 @@ class UnlockPromptActivity : AppCompatActivity() {
             )
         }
 
+        EventLogStore.init(applicationContext)
         store = DeviceStore(applicationContext, vault)
         val sessionId = intent.getStringExtra(EXTRA_SESSION_ID).orEmpty()
         val pcName = intent.getStringExtra(EXTRA_PC_NAME).orEmpty().ifBlank { "PC" }
         val pcOS = intent.getStringExtra(EXTRA_PC_OS).orEmpty()
+        val transport = intent.getStringExtra(EXTRA_TRANSPORT).orEmpty().ifBlank { "Cloud" }
 
         val active = PendingUnlockRegistry.take(sessionId)
         if (active == null) {
@@ -91,6 +96,7 @@ class UnlockPromptActivity : AppCompatActivity() {
                 UnlockPromptScreen(
                     pcName = pcName,
                     pcOS = pcOS,
+                    transport = transport,
                     user = active.user,
                     program = active.program,
                     onApprove = { triggerBiometric() },
@@ -104,13 +110,18 @@ class UnlockPromptActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        val active = session
+        if (active != null) {
+            PendingUnlockRegistry.releaseDevice(active.deviceId)
+        }
         if (!responded) {
-            session?.let { s ->
+            active?.let { s ->
+                EventLogStore.log("UNLOCK", "Dismissed (${s.transportName}) -> CANCEL")
                 CoroutineScope(Dispatchers.IO).launch { s.sendError("CANCEL") }
             }
         }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.cancel(102)
+        nm.cancel(UnlockPromptLauncher.NOTIF_PROMPT_ID)
     }
 
     private fun triggerBiometric() {
@@ -152,7 +163,9 @@ class UnlockPromptActivity : AppCompatActivity() {
                         try {
                             val pwKey = vault.finishBiometricUnseal(authedCipher, pc.pwKeyCt)
                             active.sendApproval(pwKey)
-                        } catch (_: Exception) {
+                            EventLogStore.log("UNLOCK", "Approved ${pc.pcName} via ${active.transportName}")
+                        } catch (e: Exception) {
+                            EventLogStore.log("UNLOCK", "Unseal/send error: ${e.message ?: e.javaClass.simpleName}")
                             active.sendError("APP_ERROR")
                         }
                         runOnUiThread { finish() }
@@ -183,6 +196,9 @@ class UnlockPromptActivity : AppCompatActivity() {
         if (responded) return
         responded = true
         val active = session
+        if (active != null) {
+            EventLogStore.log("UNLOCK", "Rejected (${active.transportName}) -> $code")
+        }
         CoroutineScope(Dispatchers.IO).launch {
             active?.sendError(code)
             runOnUiThread { finish() }
@@ -194,6 +210,7 @@ class UnlockPromptActivity : AppCompatActivity() {
 private fun UnlockPromptScreen(
     pcName: String,
     pcOS: String,
+    transport: String,
     user: String,
     program: String,
     onApprove: () -> Unit,
@@ -229,13 +246,11 @@ private fun UnlockPromptScreen(
                         fontWeight = FontWeight.SemiBold,
                         textAlign = TextAlign.Center
                     )
-                    if (pcOS.isNotBlank()) {
-                        Text(
-                            text = pcOS,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text(
+                        text = listOf(pcOS, "via $transport").filter { it.isNotBlank() }.joinToString(" • "),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     Surface(
                         color = MaterialTheme.colorScheme.secondaryContainer,
                         shape = MaterialTheme.shapes.medium,

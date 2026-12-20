@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
@@ -37,6 +38,20 @@ func main() {
 		TrustProxy:   trustProxy,
 		PingInterval: time.Duration(pingSec) * time.Second,
 	}, tokens)
+
+	if fcmCreds := os.Getenv("BLOWUNLOCK_FCM_CREDENTIALS"); fcmCreds != "" {
+		fcmTokensPath := envOr("BLOWUNLOCK_FCM_TOKENS_PATH", filepath.Join(filepath.Dir(dataPath), "fcm_tokens.json"))
+		fcmStore, err := store.NewFCMStore(fcmTokensPath)
+		if err != nil {
+			log.Fatalf("load fcm token store: %v", err)
+		}
+		fcmDispatcher, err := relay.LoadFCMDispatcher(fcmCreds, fcmStore)
+		if err != nil {
+			log.Fatalf("load fcm credentials: %v", err)
+		}
+		srv.SetFCM(fcmStore, fcmDispatcher)
+		log.Printf("FCM wake enabled (project=%s)", fcmDispatcher.ProjectID())
+	}
 
 	httpSrv := &http.Server{
 		Addr:              addr,

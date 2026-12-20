@@ -162,12 +162,14 @@ type Config struct {
 }
 
 type Server struct {
-	cfg      Config
-	tokens   *store.TokenStore
-	sessions *SessionHub
-	wakeHub  *WSWakeHub
-	waker    WakeDispatcher
-	limiter  *RateLimiter
+	cfg        Config
+	tokens     *store.TokenStore
+	fcmStore   *store.FCMStore
+	fcmEnabled bool
+	sessions   *SessionHub
+	wakeHub    *WSWakeHub
+	waker      WakeDispatcher
+	limiter    *RateLimiter
 
 	claimsMu sync.Mutex
 	claims   map[string]pairClaim
@@ -212,6 +214,14 @@ func (s *Server) SetWakeDispatcher(w WakeDispatcher) {
 	s.waker = w
 }
 
+func (s *Server) SetFCM(fcmStore *store.FCMStore, fcm WakeDispatcher) {
+	s.fcmStore = fcmStore
+	if fcm != nil {
+		s.fcmEnabled = true
+		s.waker = NewHybridWakeDispatcher(s.wakeHub, fcm)
+	}
+}
+
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
@@ -221,6 +231,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/phone/ws", s.handlePhoneWakeWS)
 	mux.HandleFunc("POST /api/phone/pair/claim", s.handleClaimPairing)
 	mux.HandleFunc("POST /api/phone/tokens/revoke", s.handleRevokeToken)
+	mux.HandleFunc("POST /api/phone/fcm/register", s.handleRegisterFCM)
+	mux.HandleFunc("POST /api/phone/fcm/unregister", s.handleUnregisterFCM)
 	return mux
 }
 
@@ -426,6 +438,74 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.tokens.Revoke(req.Token); err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"result": "NOT_FOUND"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"result": "OK"})
+}
+
+func (s *Server) handleRegisterFCM(w http.ResponseWriter, r *http.Request) {
+	if !s.allowRequest(r, "fcm") {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"result": "RATE_LIMITED"})
+		return
+	}
+	if !s.checkAdminAuth(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"result": "UNAUTHORIZED"})
+		return
+	}
+	if s.fcmStore == nil || !s.fcmEnabled {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"result": "FCM_NOT_CONFIGURED"})
+		return
+	}
+
+	var req struct {
+		PhoneID  string `json:"phoneId"`
+		FCMToken string `json:"fcmToken"`
+	}
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	phoneID := strings.TrimSpace(req.PhoneID)
+	fcmToken := strings.TrimSpace(req.FCMToken)
+	if phoneID == "" || len(phoneID) > 128 || fcmToken == "" || len(fcmToken) > 4096 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"result": "INVALID_REQUEST"})
+		return
+	}
+	if err := s.fcmStore.Register(phoneID, fcmToken); err != nil {
+		log.Printf("save fcm token failed: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"result": "ERROR"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"result": "OK", "fcmConfigured": true})
+}
+
+func (s *Server) handleUnregisterFCM(w http.ResponseWriter, r *http.Request) {
+	if !s.allowRequest(r, "fcm") {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"result": "RATE_LIMITED"})
+		return
+	}
+	if !s.checkAdminAuth(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"result": "UNAUTHORIZED"})
+		return
+	}
+	if s.fcmStore == nil {
+		writeJSON(w, http.StatusOK, map[string]string{"result": "OK"})
+		return
+	}
+
+	var req struct {
+		PhoneID string `json:"phoneId"`
+	}
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	phoneID := strings.TrimSpace(req.PhoneID)
+	if phoneID == "" || len(phoneID) > 128 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"result": "INVALID_REQUEST"})
+		return
+	}
+	if err := s.fcmStore.Unregister(phoneID); err != nil {
+		log.Printf("unregister fcm token failed: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"result": "ERROR"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"result": "OK"})

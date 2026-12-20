@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AssistChip
@@ -52,6 +53,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -98,6 +100,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var store: DeviceStore
     private val relayClient = RelaySessionClient()
     private var pendingBtPermissionCallback: ((Boolean) -> Unit)? = null
+    private var pendingGoogleServicesCallback: ((String?) -> Unit)? = null
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -108,6 +111,20 @@ class MainActivity : AppCompatActivity() {
     ) { granted ->
         pendingBtPermissionCallback?.invoke(granted)
         pendingBtPermissionCallback = null
+    }
+
+    private val googleServicesPicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val content = uri?.let {
+            try {
+                contentResolver.openInputStream(it)?.bufferedReader(Charsets.UTF_8)?.use { r -> r.readText() }
+            } catch (_: Exception) {
+                null
+            }
+        }
+        pendingGoogleServicesCallback?.invoke(content)
+        pendingGoogleServicesCallback = null
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -128,10 +145,14 @@ class MainActivity : AppCompatActivity() {
                 MainScreen(
                     store = store,
                     relayClient = relayClient,
-                    fcmSupported = FcmRegistrar.isAvailable(this),
+                    initialFcmSupported = FcmRegistrar.ensureInitialized(this),
                     onSyncService = { syncBackgroundService() },
                     onReconnectService = { sendServiceAction(RelayWakeService.ACTION_RECONNECT) },
                     onRequestBtPermission = { cb -> requestBtConnectPermission(cb) },
+                    onPickGoogleServicesJson = { cb ->
+                        pendingGoogleServicesCallback = cb
+                        googleServicesPicker.launch(arrayOf("application/json", "text/*", "*/*"))
+                    },
                     onConfirmBiometricSeal = { draft, onDone, onError ->
                         sealPasswordKeyWithBiometrics(draft, onDone, onError)
                     }
@@ -243,10 +264,11 @@ class MainActivity : AppCompatActivity() {
 private fun MainScreen(
     store: DeviceStore,
     relayClient: RelaySessionClient,
-    fcmSupported: Boolean,
+    initialFcmSupported: Boolean,
     onSyncService: () -> Unit,
     onReconnectService: () -> Unit,
     onRequestBtPermission: ((Boolean) -> Unit) -> Unit,
+    onPickGoogleServicesJson: ((String?) -> Unit) -> Unit,
     onConfirmBiometricSeal: (PairingDraft, () -> Unit, (String) -> Unit) -> Unit
 ) {
     val context = LocalContext.current
@@ -254,6 +276,7 @@ private fun MainScreen(
     val snackbar = remember { SnackbarHostState() }
 
     var selectedTab by remember { mutableIntStateOf(0) }
+    var fcmSupported by remember { mutableStateOf(initialFcmSupported) }
 
     val initialCfg = remember { store.loadConfig() }
     var vpsUrl by remember { mutableStateOf(initialCfg.vpsUrl) }
@@ -380,7 +403,7 @@ private fun MainScreen(
                                     )
                                     Text(
                                         text = if (!fcmSupported) {
-                                            "Not enabled in this build"
+                                            "Import your google-services.json below to enable"
                                         } else if (fcmEnabled) {
                                             fcmDetail
                                         } else {
@@ -434,6 +457,33 @@ private fun MainScreen(
                                         }
                                     )
                                 }
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    onPickGoogleServicesJson { rawJson ->
+                                        if (rawJson.isNullOrBlank()) return@onPickGoogleServicesJson
+                                        val imported = FcmRegistrar.importGoogleServicesJson(context, store, rawJson)
+                                        if (imported.isSuccess) {
+                                            fcmSupported = FcmRegistrar.isAvailable(context)
+                                            scope.launch {
+                                                if (fcmEnabled && vpsUrl.isNotBlank() && adminSecret.isNotBlank()) {
+                                                    FcmRegistrar.syncRegistration(context, store, relayClient)
+                                                }
+                                                snackbar.showSnackbar("Imported Firebase config (${imported.getOrNull()})")
+                                            }
+                                        } else {
+                                            scope.launch {
+                                                snackbar.showSnackbar(imported.exceptionOrNull()?.message ?: "Invalid google-services.json")
+                                            }
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.size(8.dp))
+                                Text(if (fcmSupported) "Replace google-services.json" else "Import google-services.json")
                             }
 
                             HorizontalDivider(color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.15f))

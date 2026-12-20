@@ -22,6 +22,14 @@ data class PairedPc(
     val pairedAtMs: Long
 )
 
+@Serializable
+data class FirebaseClientConfig(
+    val projectId: String,
+    val projectNumber: String,
+    val applicationId: String,
+    val apiKey: String
+)
+
 data class ServerConfig(
     val vpsUrl: String,
     val adminSecret: String,
@@ -48,6 +56,7 @@ class DeviceStore(
         private const val KEY_BT_FALLBACK_ENABLED = "bt_fallback_enabled"
         private const val KEY_FCM_ENABLED = "fcm_enabled"
         private const val KEY_FCM_TOKEN = "fcm_token"
+        private const val KEY_FIREBASE_CFG = "firebase_client_cfg"
         private const val KEY_DEVICES = "paired_pcs"
     }
 
@@ -105,6 +114,23 @@ class DeviceStore(
 
     fun setFcmToken(token: String) {
         prefs.edit().putString(KEY_FCM_TOKEN, token).apply()
+    }
+
+    fun getFirebaseConfig(): FirebaseClientConfig? {
+        val raw = prefs.getString(KEY_FIREBASE_CFG, null) ?: return null
+        return try {
+            json.decodeFromString<FirebaseClientConfig>(raw)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun saveFirebaseConfig(config: FirebaseClientConfig) {
+        prefs.edit().putString(KEY_FIREBASE_CFG, json.encodeToString(config)).apply()
+    }
+
+    fun clearFirebaseConfig() {
+        prefs.edit().remove(KEY_FIREBASE_CFG).apply()
     }
 
     fun getPairedPcs(): List<PairedPc> {

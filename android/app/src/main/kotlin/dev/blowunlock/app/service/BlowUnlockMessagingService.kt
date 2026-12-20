@@ -2,11 +2,13 @@ package dev.blowunlock.app.service
 
 import android.content.Context
 import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseOptions
 import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import dev.blowunlock.app.data.DeviceStore
 import dev.blowunlock.app.data.EventLogStore
+import dev.blowunlock.app.data.FirebaseClientConfig
 import dev.blowunlock.app.network.RelaySessionClient
 import dev.blowunlock.protocol.WakeMessage
 import kotlinx.coroutines.CoroutineScope
@@ -17,16 +19,97 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.coroutines.resume
 
 object FcmRegistrar {
     private val _fcmStatus = MutableStateFlow("Not configured")
     val fcmStatus: StateFlow<String> = _fcmStatus.asStateFlow()
 
+    fun ensureInitialized(context: Context): Boolean {
+        val appCtx = context.applicationContext
+        if (isAvailable(appCtx)) return true
+        val saved = DeviceStore(appCtx).getFirebaseConfig() ?: return false
+        return initializeWithConfig(appCtx, saved)
+    }
+
     fun isAvailable(context: Context): Boolean {
         return try {
             FirebaseApp.getApps(context.applicationContext).isNotEmpty()
         } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun parseGoogleServicesJson(rawJson: String, targetPackage: String = "dev.blowunlock.app"): FirebaseClientConfig {
+        val root = Json.parseToJsonElement(rawJson).jsonObject
+        val projectInfo = root["project_info"]?.jsonObject
+            ?: throw IllegalArgumentException("Missing project_info in google-services.json")
+        val projectId = projectInfo["project_id"]?.jsonPrimitive?.content.orEmpty().trim()
+        val projectNumber = projectInfo["project_number"]?.jsonPrimitive?.content.orEmpty().trim()
+        val clients = root["client"]?.jsonArray
+            ?: throw IllegalArgumentException("Missing client array in google-services.json")
+        val clientObj = clients.map { it.jsonObject }.firstOrNull { c ->
+            c["client_info"]?.jsonObject
+                ?.get("android_client_info")?.jsonObject
+                ?.get("package_name")?.jsonPrimitive?.content == targetPackage
+        } ?: clients.firstOrNull()?.jsonObject
+            ?: throw IllegalArgumentException("No Android client found in google-services.json")
+
+        val appId = clientObj["client_info"]?.jsonObject
+            ?.get("mobilesdk_app_id")?.jsonPrimitive?.content.orEmpty().trim()
+        val apiKey = clientObj["api_key"]?.jsonArray
+            ?.firstOrNull()?.jsonObject
+            ?.get("current_key")?.jsonPrimitive?.content.orEmpty().trim()
+
+        if (projectId.isBlank() || projectNumber.isBlank() || appId.isBlank() || apiKey.isBlank()) {
+            throw IllegalArgumentException("Incomplete google-services.json (need project_id, project_number, mobilesdk_app_id, api_key)")
+        }
+        return FirebaseClientConfig(
+            projectId = projectId,
+            projectNumber = projectNumber,
+            applicationId = appId,
+            apiKey = apiKey
+        )
+    }
+
+    fun importGoogleServicesJson(context: Context, store: DeviceStore, rawJson: String): Result<String> {
+        EventLogStore.init(context)
+        return try {
+            val cfg = parseGoogleServicesJson(rawJson, context.packageName)
+            store.saveFirebaseConfig(cfg)
+            val appCtx = context.applicationContext
+            // Re-initialize default FirebaseApp if already initialized from a previous runtime import.
+            try {
+                FirebaseApp.getApps(appCtx).forEach { it.delete() }
+            } catch (_: Exception) {
+            }
+            if (!initializeWithConfig(appCtx, cfg)) {
+                return Result.failure(IllegalStateException("Failed initializing FirebaseApp"))
+            }
+            _fcmStatus.value = "Imported (${cfg.projectId}) — enable toggle"
+            EventLogStore.log("FCM", "Imported google-services.json for project=${cfg.projectId}")
+            Result.success(cfg.projectId)
+        } catch (e: Exception) {
+            EventLogStore.log("FCM", "Import failed: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    private fun initializeWithConfig(appCtx: Context, cfg: FirebaseClientConfig): Boolean {
+        return try {
+            val opts = FirebaseOptions.Builder()
+                .setProjectId(cfg.projectId)
+                .setGcmSenderId(cfg.projectNumber)
+                .setApplicationId(cfg.applicationId)
+                .setApiKey(cfg.apiKey)
+                .build()
+            FirebaseApp.initializeApp(appCtx, opts) != null
+        } catch (e: Exception) {
+            EventLogStore.log("FCM", "FirebaseApp init failed: ${e.message}")
             false
         }
     }

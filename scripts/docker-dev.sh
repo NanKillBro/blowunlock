@@ -14,7 +14,8 @@ Commands:
   relay-build         Build production Docker image for relay/
   android-image       Build the Android SDK + Gradle builder Docker image
   android-test        Run Kotlin protocol-core JVM unit & crypto tests in Docker
-  android-apk         Build debug Android APK in Docker (android/app/build/outputs/apk/debug/)
+  android-apk         Build debug Android APK in Docker (uses google-services.json if present)
+  android-apk-generic Build generic shareable APK without baking in local google-services.json
   crypto-interop      Verify C++ pcbu-desktop CryptUtils <-> Kotlin protocol-core byte compatibility
 EOF
 }
@@ -48,6 +49,14 @@ case "$cmd" in
       -v blowunlock-android-keys:/root/.android \
       -w /workspace/android \
       "$IMAGE_ANDROID" gradle :app:assembleDebug
+    ;;
+  android-apk-generic)
+    docker run --rm \
+      -v "$ROOT_DIR:/workspace" \
+      -v blowunlock-gradle-cache:/root/.gradle \
+      -v blowunlock-android-keys:/root/.android \
+      -w /workspace/android \
+      "$IMAGE_ANDROID" gradle :app:clean :app:assembleDebug -PnoGoogleServices=true
     ;;
   crypto-interop)
     docker run --rm \

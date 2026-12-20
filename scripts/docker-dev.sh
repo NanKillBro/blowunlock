@@ -45,6 +45,7 @@ case "$cmd" in
     docker run --rm \
       -v "$ROOT_DIR:/workspace" \
       -v blowunlock-gradle-cache:/root/.gradle \
+      -v blowunlock-android-keys:/root/.android \
       -w /workspace/android \
       "$IMAGE_ANDROID" gradle :app:assembleDebug
     ;;

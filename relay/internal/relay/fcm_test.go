@@ -13,8 +13,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"blowunlock/relay/internal/store"
+	"github.com/gorilla/websocket"
 )
 
 func generateTestServiceAccountJSON(t *testing.T, tokenURI string) []byte {
@@ -177,5 +179,79 @@ func TestFCMWakeAndHybridFallback(t *testing.T) {
 	}
 	if _, ok := fcmStore.Lookup("phone-fcm-1"); ok {
 		t.Fatalf("expected unregistered fcm token to be removed from store")
+	}
+}
+
+func TestPhoneJoinTimeoutClosesPCWith4003(t *testing.T) {
+	dir := t.TempDir()
+	tokens, err := store.NewTokenStore(filepath.Join(dir, "tokens.json"))
+	if err != nil {
+		t.Fatalf("token store: %v", err)
+	}
+	fcmStore, err := store.NewFCMStore(filepath.Join(dir, "fcm_tokens.json"))
+	if err != nil {
+		t.Fatalf("fcm store: %v", err)
+	}
+
+	mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			writeJSON(w, http.StatusOK, map[string]any{"access_token": "tok", "expires_in": 3600})
+		default:
+			writeJSON(w, http.StatusOK, map[string]string{"name": "projects/test/messages/1"})
+		}
+	}))
+	defer mockGoogle.Close()
+
+	saJSON := generateTestServiceAccountJSON(t, mockGoogle.URL+"/token")
+	fcmDisp, err := NewFCMDispatcherFromJSON(saJSON, fcmStore, mockGoogle.URL, mockGoogle.Client())
+	if err != nil {
+		t.Fatalf("new fcm dispatcher: %v", err)
+	}
+
+	srv := NewServer(Config{
+		AdminSecret:      "test-admin-secret-at-least-24-chars",
+		UnlockTTL:        30 * time.Second,
+		PhoneJoinTimeout: 200 * time.Millisecond,
+		RatePerMinute:    600,
+		RateBurst:        100,
+	}, tokens)
+	srv.SetFCM(fcmStore, fcmDisp)
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	cloudToken, _ := tokens.Issue("offline-phone")
+	_ = fcmStore.Register("offline-phone", "fcm-tok-offline")
+
+	resp, err := http.Post(ts.URL+"/rest/pcbu/cloudUnlock", "application/json", bytes.NewBufferString(`{"token":"`+cloudToken+`"}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("cloudUnlock failed: err=%v resp=%v", err, resp)
+	}
+	var unlock struct {
+		SessionID string `json:"sessionId"`
+		RelayURL  string `json:"relayUrl"`
+		JoinToken string `json:"joinToken"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&unlock)
+	_ = resp.Body.Close()
+
+	pcConn, _, err := websocket.DefaultDialer.Dial(unlock.RelayURL, nil)
+	if err != nil {
+		t.Fatalf("dial relay: %v", err)
+	}
+	defer pcConn.Close()
+
+	_ = pcConn.WriteJSON(map[string]string{
+		"sid":     unlock.SessionID,
+		"token":   unlock.JoinToken,
+		"role":    "pc",
+		"version": RelayProtocolVersion,
+	})
+
+	_ = pcConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, err = pcConn.ReadMessage()
+	if !websocket.IsCloseError(err, CloseCodePeerUnavail) {
+		t.Fatalf("expected close code %d when offline phone never joins, got %v", CloseCodePeerUnavail, err)
 	}
 }

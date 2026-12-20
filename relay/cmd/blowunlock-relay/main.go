@@ -26,6 +26,7 @@ func main() {
 	publicWSURL := os.Getenv("BLOWUNLOCK_PUBLIC_WS_URL")
 	trustProxy := envOr("BLOWUNLOCK_TRUST_PROXY", "false") == "true"
 	pingSec := envInt("BLOWUNLOCK_WS_PING_SECONDS", 60)
+	phoneJoinSec := envInt("BLOWUNLOCK_PHONE_JOIN_TIMEOUT_SECONDS", 5)
 
 	tokens, err := store.NewTokenStore(dataPath)
 	if err != nil {
@@ -33,10 +34,11 @@ func main() {
 	}
 
 	srv := relay.NewServer(relay.Config{
-		AdminSecret:  adminSecret,
-		PublicWSURL:  publicWSURL,
-		TrustProxy:   trustProxy,
-		PingInterval: time.Duration(pingSec) * time.Second,
+		AdminSecret:      adminSecret,
+		PublicWSURL:      publicWSURL,
+		TrustProxy:       trustProxy,
+		PingInterval:     time.Duration(pingSec) * time.Second,
+		PhoneJoinTimeout: time.Duration(phoneJoinSec) * time.Second,
 	}, tokens)
 
 	if fcmCreds := os.Getenv("BLOWUNLOCK_FCM_CREDENTIALS"); fcmCreds != "" {

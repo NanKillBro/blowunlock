@@ -151,14 +151,15 @@ type pairClaim struct {
 }
 
 type Config struct {
-	AdminSecret   string
-	PublicWSURL   string
-	TrustProxy    bool
-	UnlockTTL     time.Duration
-	PairingTTL    time.Duration
-	PingInterval  time.Duration
-	RatePerMinute float64
-	RateBurst     float64
+	AdminSecret      string
+	PublicWSURL      string
+	TrustProxy       bool
+	UnlockTTL        time.Duration
+	PhoneJoinTimeout time.Duration
+	PairingTTL       time.Duration
+	PingInterval     time.Duration
+	RatePerMinute    float64
+	RateBurst        float64
 }
 
 type Server struct {
@@ -180,6 +181,9 @@ type Server struct {
 func NewServer(cfg Config, tokens *store.TokenStore) *Server {
 	if cfg.UnlockTTL <= 0 {
 		cfg.UnlockTTL = 60 * time.Second
+	}
+	if cfg.PhoneJoinTimeout <= 0 {
+		cfg.PhoneJoinTimeout = 5 * time.Second
 	}
 	if cfg.PairingTTL <= 0 {
 		cfg.PairingTTL = 120 * time.Second
@@ -392,7 +396,7 @@ func (s *Server) handleCloudUnlock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sess, err := s.sessions.Create(s.cfg.UnlockTTL)
+	sess, err := s.sessions.CreateWithPhoneJoinTimeout(s.cfg.UnlockTTL, s.cfg.PhoneJoinTimeout)
 	if err != nil {
 		log.Printf("create unlock session failed: %v", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"result": "ERROR"})

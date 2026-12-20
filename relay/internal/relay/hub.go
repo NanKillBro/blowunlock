@@ -69,6 +69,7 @@ type Session struct {
 	pendingBytes int
 	closed       bool
 	timer        *time.Timer
+	joinTimer    *time.Timer
 }
 
 type SessionHub struct {
@@ -83,6 +84,10 @@ func NewSessionHub() *SessionHub {
 }
 
 func (h *SessionHub) Create(ttl time.Duration) (*Session, error) {
+	return h.CreateWithPhoneJoinTimeout(ttl, 0)
+}
+
+func (h *SessionHub) CreateWithPhoneJoinTimeout(ttl, phoneJoinTimeout time.Duration) (*Session, error) {
 	sid, err := store.RandomHex(24)
 	if err != nil {
 		return nil, err
@@ -107,9 +112,21 @@ func (h *SessionHub) Create(ttl time.Duration) (*Session, error) {
 	h.sessions[sid] = s
 	h.mu.Unlock()
 
+	s.mu.Lock()
 	s.timer = time.AfterFunc(ttl, func() {
 		h.expire(sid, CloseCodeTimeout, "session expired")
 	})
+	if phoneJoinTimeout > 0 && phoneJoinTimeout < ttl {
+		s.joinTimer = time.AfterFunc(phoneJoinTimeout, func() {
+			s.mu.Lock()
+			joined := s.phoneJoined
+			s.mu.Unlock()
+			if !joined {
+				h.expire(sid, CloseCodePeerUnavail, "phone did not join in time")
+			}
+		})
+	}
+	s.mu.Unlock()
 
 	return s, nil
 }
@@ -131,6 +148,12 @@ func (h *SessionHub) expire(sid string, code int, reason string) {
 		return
 	}
 	s.closed = true
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+	if s.joinTimer != nil {
+		s.joinTimer.Stop()
+	}
 	pc := s.pc
 	phone := s.phone
 	s.mu.Unlock()
@@ -204,6 +227,9 @@ func (h *SessionHub) HandleConn(conn *websocket.Conn) {
 		}
 		s.phoneJoined = true
 		s.phone = p
+		if s.joinTimer != nil {
+			s.joinTimer.Stop()
+		}
 		toFlush = s.pendingForPh
 		s.pendingForPh = nil
 	}

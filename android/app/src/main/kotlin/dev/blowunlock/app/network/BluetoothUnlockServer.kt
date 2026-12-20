@@ -3,6 +3,7 @@ package dev.blowunlock.app.network
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
@@ -82,6 +83,9 @@ class BluetoothUnlockServer(
 
     @SuppressLint("MissingPermission")
     fun start() {
+        if (acceptJob?.isActive == true && serverSocket != null) {
+            return
+        }
         stop()
         if (!hasConnectPermission(context)) {
             _btStatus.value = "Bluetooth permission required"
@@ -103,11 +107,12 @@ class BluetoothUnlockServer(
 
         acceptJob = scope.launch(Dispatchers.IO) {
             try {
-                // Secure RFCOMM enforces OS Bluetooth bonding + link encryption.
-                val sock = adapter.listenUsingRfcommWithServiceRecord(SERVICE_NAME, SERVICE_UUID)
+                // Insecure RFCOMM avoids Android 14/15 SMP-over-BR stalls with raw Linux BlueZ sockets;
+                // we enforce OS bonding (BOND_BONDED) in handleClient + E2E AES-256-GCM + Strong Biometric.
+                val sock = adapter.listenUsingInsecureRfcommWithServiceRecord(SERVICE_NAME, SERVICE_UUID)
                 serverSocket = sock
-                _btStatus.value = "Listening (Secure RFCOMM)"
-                EventLogStore.log("BT", "Passive Secure RFCOMM listener ready")
+                _btStatus.value = "Listening (Bonded RFCOMM)"
+                EventLogStore.log("BT", "Passive RFCOMM listener ready (bonded devices only)")
 
                 while (isActive) {
                     val client = try {
@@ -132,7 +137,7 @@ class BluetoothUnlockServer(
                 closeServerSocket()
                 if (!adapter.isEnabled) {
                     _btStatus.value = "Waiting for Bluetooth to turn on"
-                } else if (_btStatus.value == "Listening (Secure RFCOMM)") {
+                } else if (_btStatus.value == "Listening (Bonded RFCOMM)") {
                     _btStatus.value = "Stopped"
                 }
             }
@@ -155,8 +160,18 @@ class BluetoothUnlockServer(
         }
     }
 
+    @SuppressLint("MissingPermission")
     private suspend fun handleClient(socket: BluetoothSocket) {
-        EventLogStore.log("BT", "Incoming Secure RFCOMM connection")
+        val remote = socket.remoteDevice
+        if (remote == null || remote.bondState != BluetoothDevice.BOND_BONDED) {
+            EventLogStore.log("BT", "Rejected unbonded Bluetooth device")
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
+            return
+        }
+        EventLogStore.log("BT", "Incoming RFCOMM connection from bonded device")
         try {
             val frame = withTimeout(10_000L) { readFirstFrame(socket) }
             if (frame.packetId != PacketFraming.PACKET_ID_UNLOCK_REQUEST) {

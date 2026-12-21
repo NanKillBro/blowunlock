@@ -1,0 +1,423 @@
+diff --git a/common/src/connection/unlock/BaseUnlockConnection.cpp b/common/src/connection/unlock/BaseUnlockConnection.cpp
+index 7997c38..95762a5 100644
+--- a/common/src/connection/unlock/BaseUnlockConnection.cpp
++++ b/common/src/connection/unlock/BaseUnlockConnection.cpp
+@@ -40,6 +40,28 @@ UnlockPhase BaseUnlockConnection::GetPhase() const {
+   return m_IsRunning ? m_Phase.load() : UnlockPhase::FINISHED;
+ }
+ 
++std::string BaseUnlockConnection::GetDisplayDeviceName() const {
++  std::lock_guard lock(m_StateMutex);
++  return m_PairedDevice.deviceName;
++}
++
++std::string BaseUnlockConnection::GetTransportLabel() const {
++  std::lock_guard lock(m_StateMutex);
++  switch(m_PairedDevice.pairingMethod) {
++    case PairingMethod::CLOUD:
++      return "Cloud";
++    case PairingMethod::BLUETOOTH:
++      return "Bluetooth";
++    case PairingMethod::TCP:
++      return "TCP";
++    case PairingMethod::UDP:
++    case PairingMethod::MANUAL_UDP:
++      return "Local";
++    default:
++      return {};
++  }
++}
++
+ void BaseUnlockConnection::SetPhase(UnlockPhase phase) {
+   m_Phase = phase;
+ }
+diff --git a/common/src/connection/unlock/BaseUnlockConnection.h b/common/src/connection/unlock/BaseUnlockConnection.h
+index f52c0ba..118a937 100644
+--- a/common/src/connection/unlock/BaseUnlockConnection.h
++++ b/common/src/connection/unlock/BaseUnlockConnection.h
+@@ -37,6 +37,8 @@ public:
+   PairedDevice GetDevice();
+   PacketUnlockResponseData GetResponseData();
+   [[nodiscard]] UnlockPhase GetPhase() const;
++  [[nodiscard]] virtual std::string GetDisplayDeviceName() const;
++  [[nodiscard]] virtual std::string GetTransportLabel() const;
+ 
+   void SetUnlockInfo(const std::string &authUser, const std::string &authProgram);
+   void SetAllowedDevices(const std::vector<PairedDevice> &devices);
+@@ -73,7 +75,7 @@ protected:
+ 
+   std::map<ConnectionStream *, ConnectionInfo> m_Connections{};
+   std::vector<PairedDevice> m_AllowedDevices{};
+-  std::mutex m_StateMutex{};
++  mutable std::mutex m_StateMutex{};
+ 
+   std::string m_AuthUser{};
+   std::string m_AuthProgram{};
+diff --git a/common/src/handler/UnlockHandler.cpp b/common/src/handler/UnlockHandler.cpp
+index 3d41bd2..9eac409 100644
+--- a/common/src/handler/UnlockHandler.cpp
++++ b/common/src/handler/UnlockHandler.cpp
+@@ -9,6 +9,7 @@
+ #include "connection/unlock/clients/TCPUnlockClient.h"
+ #include "connection/unlock/servers/TCPUnlockServer.h"
+ #include "storage/AppSettings.h"
++#include "utils/RestClient.h"
+ 
+ #ifdef WINDOWS
+ #include <Windows.h>
+@@ -53,6 +54,7 @@ public:
+ 
+     m_StopRequested = false;
+     m_IsRunning = true;
++    m_ActiveTransport = 0;
+     SetPhase(UnlockPhase::CLOUD_REQUESTING);
+     m_Cloud = std::make_unique<CloudUnlockClient>(m_PairedDevice);
+     m_Cloud->SetUnlockInfo(m_AuthUser, m_AuthProgram);
+@@ -71,6 +73,10 @@ public:
+       m_AcceptThread.join();
+   }
+ 
++  std::string GetTransportLabel() const override {
++    return m_ActiveTransport.load() == 1 ? "Bluetooth" : "Cloud";
++  }
++
+ private:
+   void RunLoop() {
+     auto startTime = Utils::GetCurrentTimeMs();
+@@ -84,7 +90,11 @@ private:
+         if(cs != UnlockState::UNKNOWN) {
+           cloudFinal = cs;
+           if(cs == UnlockState::SUCCESS) {
+-            m_PairedDevice = m_Cloud->GetDevice();
++            m_ActiveTransport = 0;
++            {
++              std::lock_guard lock(m_StateMutex);
++              m_PairedDevice = m_Cloud->GetDevice();
++            }
+             m_ResponseData = m_Cloud->GetResponseData();
+             m_UnlockState = UnlockState::SUCCESS;
+             break;
+@@ -118,7 +128,11 @@ private:
+         if(bs != UnlockState::UNKNOWN) {
+           btFinal = bs;
+           if(bs == UnlockState::SUCCESS) {
+-            m_PairedDevice = m_BT->GetDevice();
++            m_ActiveTransport = 1;
++            {
++              std::lock_guard lock(m_StateMutex);
++              m_PairedDevice = m_BT->GetDevice();
++            }
+             m_ResponseData = m_BT->GetResponseData();
+             m_UnlockState = UnlockState::SUCCESS;
+             break;
+@@ -132,11 +146,19 @@ private:
+ 
+       auto cloudPhase = m_Cloud ? m_Cloud->GetPhase() : UnlockPhase::FINISHED;
+       auto btPhase = m_BT ? m_BT->GetPhase() : UnlockPhase::FINISHED;
+-      if(cloudPhase == UnlockPhase::PHONE_UNLOCKING || btPhase == UnlockPhase::PHONE_UNLOCKING) {
++      if(cloudPhase == UnlockPhase::PHONE_UNLOCKING && btPhase != UnlockPhase::PHONE_UNLOCKING) {
++        m_ActiveTransport = 0;
++        SetPhase(UnlockPhase::PHONE_UNLOCKING);
++      } else if(btPhase == UnlockPhase::PHONE_UNLOCKING && cloudPhase != UnlockPhase::PHONE_UNLOCKING) {
++        m_ActiveTransport = 1;
++        SetPhase(UnlockPhase::PHONE_UNLOCKING);
++      } else if(cloudPhase == UnlockPhase::PHONE_UNLOCKING || btPhase == UnlockPhase::PHONE_UNLOCKING) {
+         SetPhase(UnlockPhase::PHONE_UNLOCKING);
+       } else if(btStarted && cloudFinal != UnlockState::UNKNOWN && btFinal == UnlockState::UNKNOWN) {
++        m_ActiveTransport = 1;
+         SetPhase(UnlockPhase::CLIENT_CONNECTING);
+       } else if(cloudFinal == UnlockState::UNKNOWN && m_Cloud) {
++        m_ActiveTransport = 0;
+         SetPhase(cloudPhase);
+       }
+ 
+@@ -162,6 +184,7 @@ private:
+   std::unique_ptr<CloudUnlockClient> m_Cloud{};
+   std::unique_ptr<BTUnlockClient> m_BT{};
+   std::atomic<bool> m_StopRequested{false};
++  std::atomic<int> m_ActiveTransport{0};
+ };
+ } // namespace
+ 
+@@ -169,15 +192,94 @@ UnlockHandler::UnlockHandler(const std::function<void(std::string)> &printMessag
+   m_PrintMessage = printMessage;
+ }
+ 
++std::string UnlockHandler::FormatUnlockingStatus() const {
++  if(m_UnlockingDevices.empty())
++    return UnlockPhaseUtils::ToString(UnlockPhase::PHONE_UNLOCKING);
++
++  bool allNamed = std::all_of(m_UnlockingDevices.begin(), m_UnlockingDevices.end(),
++                              [](const UnlockingDeviceEntry &e) { return !e.deviceName.empty(); });
++  if(!allNamed)
++    return UnlockPhaseUtils::ToString(UnlockPhase::PHONE_UNLOCKING);
++
++  const auto &firstTransport = m_UnlockingDevices.front().transport;
++  bool sameTransport = !firstTransport.empty() &&
++                       std::all_of(m_UnlockingDevices.begin(), m_UnlockingDevices.end(),
++                                   [&](const UnlockingDeviceEntry &e) { return e.transport == firstTransport; });
++
++  std::string joined{};
++  for(size_t i = 0; i < m_UnlockingDevices.size(); ++i) {
++    if(i > 0)
++      joined += " or ";
++    joined += m_UnlockingDevices[i].deviceName;
++    if(!sameTransport && !m_UnlockingDevices[i].transport.empty())
++      joined += fmt::format(" ({})", m_UnlockingDevices[i].transport);
++  }
++
++  if(sameTransport)
++    return fmt::format("Use {} to unlock ({})...", joined, firstTransport);
++  return fmt::format("Use {} to unlock...", joined);
++}
++
+ void UnlockHandler::PrintStatus(const BaseUnlockConnection *owner, UnlockPhase phase) {
+   std::lock_guard lock(m_StatusMutex);
+   if(m_StatusDone)
+     return;
++
++  if(phase == UnlockPhase::PHONE_UNLOCKING) {
++    auto name = owner != nullptr ? owner->GetDisplayDeviceName() : std::string{};
++    auto transport = owner != nullptr ? owner->GetTransportLabel() : std::string{};
++    auto it = std::find_if(m_UnlockingDevices.begin(), m_UnlockingDevices.end(),
++                           [owner](const UnlockingDeviceEntry &e) { return e.owner == owner; });
++    if(it != m_UnlockingDevices.end()) {
++      it->deviceName = name;
++      it->transport = transport;
++    } else {
++      m_UnlockingDevices.push_back({owner, name, transport});
++    }
++    m_StatusPhase = UnlockPhase::PHONE_UNLOCKING;
++    m_StatusOwner = m_UnlockingDevices.front().owner;
++    auto message = FormatUnlockingStatus();
++    if(message.empty() || message == m_StatusMessage)
++      return;
++    m_StatusMessage = message;
++    m_PrintMessage(message);
++    return;
++  }
++
++  std::erase_if(m_UnlockingDevices, [owner](const UnlockingDeviceEntry &e) { return e.owner == owner; });
++  if(!m_UnlockingDevices.empty()) {
++    m_StatusPhase = UnlockPhase::PHONE_UNLOCKING;
++    m_StatusOwner = m_UnlockingDevices.front().owner;
++    auto message = FormatUnlockingStatus();
++    if(!message.empty() && message != m_StatusMessage) {
++      m_StatusMessage = message;
++      m_PrintMessage(message);
++    }
++    return;
++  }
++
+   if(phase < m_StatusPhase && owner != m_StatusOwner)
+     return;
+   m_StatusPhase = phase;
+   m_StatusOwner = owner;
+-  auto message = UnlockPhaseUtils::ToString(phase);
++
++  std::string message{};
++  if(phase == UnlockPhase::CLOUD_CONNECTING && !m_CloudDomain.empty()) {
++    message = fmt::format("Connecting to cloud ({})...", m_CloudDomain);
++  } else if(phase == UnlockPhase::CLIENT_CONNECTING && owner != nullptr) {
++    auto name = owner->GetDisplayDeviceName();
++    auto transport = owner->GetTransportLabel();
++    if(transport == "Bluetooth") {
++      message = !name.empty() ? fmt::format("Connecting to {} via Bluetooth...", name) : "Connecting via Bluetooth...";
++    } else if(!name.empty()) {
++      message = fmt::format("Connecting to {}...", name);
++    } else {
++      message = UnlockPhaseUtils::ToString(phase);
++    }
++  } else {
++    message = UnlockPhaseUtils::ToString(phase);
++  }
++
+   if(message.empty() || message == m_StatusMessage)
+     return;
+   m_StatusMessage = message;
+@@ -195,6 +297,15 @@ void UnlockHandler::PrintStatus(const std::string &message) {
+ 
+ UnlockResult UnlockHandler::GetResult(const std::string &authUser, const std::string &authProgram, const std::vector<std::string> &deviceIds,
+                                       std::atomic<bool> *isRunning) {
++  {
++    std::lock_guard lock(m_StatusMutex);
++    m_StatusPhase = UnlockPhase::FINISHED;
++    m_StatusOwner = nullptr;
++    m_StatusMessage.clear();
++    m_UnlockingDevices.clear();
++    m_StatusDone = false;
++    m_CloudDomain = RestClient::GetCloudDisplayDomain();
++  }
+   auto settings = AppSettings::Get();
+   auto devices = PairedDevicesStorage::GetDevicesForUser(authUser);
+   auto hasTCPServer = false;
+@@ -282,7 +393,10 @@ UnlockResult UnlockHandler::GetResult(const std::string &authUser, const std::st
+       }
+       if(isFinalResult) {
+         try {
+-          PrintStatus(UnlockStateUtils::ToString(serverResult.state));
++          auto statusMsg = UnlockStateUtils::ToString(serverResult.state);
++          if(serverResult.state == UnlockState::SUCCESS && numServers > 1 && !serverResult.device.deviceName.empty())
++            statusMsg = fmt::format("Success ({}).", serverResult.device.deviceName);
++          PrintStatus(statusMsg);
+         } catch(const std::exception &ex) {
+           spdlog::error("Failed printing unlock status: {}", ex.what());
+         }
+@@ -367,7 +481,7 @@ UnlockResult UnlockHandler::RunServer(BaseUnlockConnection *connection, UDPUnloc
+     std::this_thread::sleep_for(std::chrono::milliseconds(20));
+   }
+ 
+-  if(state != UnlockState::SUCCESS)
++  if(state != UnlockState::SUCCESS && currentResult->load().state != UnlockState::SUCCESS)
+     PrintStatus(connection, UnlockPhase::FINISHED);
+   connection->Stop();
+   keyScanner.Stop();
+diff --git a/common/src/handler/UnlockHandler.h b/common/src/handler/UnlockHandler.h
+index c82274d..3a8d1a7 100644
+--- a/common/src/handler/UnlockHandler.h
++++ b/common/src/handler/UnlockHandler.h
+@@ -51,12 +51,21 @@ private:
+ 
+   void PrintStatus(const BaseUnlockConnection *owner, UnlockPhase phase);
+   void PrintStatus(const std::string &message);
++  std::string FormatUnlockingStatus() const;
++
++  struct UnlockingDeviceEntry {
++    const BaseUnlockConnection *owner{};
++    std::string deviceName{};
++    std::string transport{};
++  };
+ 
+   std::function<void(std::string)> m_PrintMessage{};
+   std::mutex m_StatusMutex{};
+   UnlockPhase m_StatusPhase{UnlockPhase::FINISHED};
+   const BaseUnlockConnection *m_StatusOwner{};
+   std::string m_StatusMessage{};
++  std::string m_CloudDomain{};
++  std::vector<UnlockingDeviceEntry> m_UnlockingDevices{};
+   bool m_StatusDone{};
+ };
+ 
+diff --git a/common/src/utils/RestClient.cpp b/common/src/utils/RestClient.cpp
+index 8f73e5d..5e5e833 100644
+--- a/common/src/utils/RestClient.cpp
++++ b/common/src/utils/RestClient.cpp
+@@ -1,8 +1,13 @@
+ #include "RestClient.h"
+ 
++#include <algorithm>
++#include <array>
++#include <cctype>
+ #include <cstdlib>
+ #include <nlohmann/json.hpp>
+ #include <spdlog/spdlog.h>
++#include <string_view>
++#include <vector>
+ 
+ #include "AppInfo.h"
+ #include "connection/web/HttpClient.h"
+@@ -26,6 +31,92 @@ static std::string GetCloudBaseUrl() {
+   return url;
+ }
+ 
++static std::string ExtractRootDomain(const std::string &url) {
++  if(url.empty())
++    return {};
++
++  std::string_view sv(url);
++  while(!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front())))
++    sv.remove_prefix(1);
++  while(!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back())))
++    sv.remove_suffix(1);
++
++  if(auto schemePos = sv.find("://"); schemePos != std::string_view::npos)
++    sv.remove_prefix(schemePos + 3);
++
++  // Drop path, query, and fragment immediately so secret path prefixes are never inspected or exposed.
++  if(auto pathPos = sv.find_first_of("/?#"); pathPos != std::string_view::npos)
++    sv = sv.substr(0, pathPos);
++
++  if(auto atPos = sv.rfind('@'); atPos != std::string_view::npos)
++    sv.remove_prefix(atPos + 1);
++
++  if(sv.empty())
++    return {};
++
++  if(sv.front() == '[') {
++    auto closePos = sv.find(']');
++    if(closePos == std::string_view::npos)
++      return {};
++    return std::string(sv.substr(1, closePos - 1));
++  }
++
++  if(auto colonPos = sv.find(':'); colonPos != std::string_view::npos)
++    sv = sv.substr(0, colonPos);
++
++  while(!sv.empty() && sv.back() == '.')
++    sv.remove_suffix(1);
++  if(sv.empty())
++    return {};
++
++  std::string host(sv);
++  std::transform(host.begin(), host.end(), host.begin(),
++                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++
++  std::vector<std::string_view> labels{};
++  size_t start = 0;
++  while(start <= host.size()) {
++    auto dot = host.find('.', start);
++    if(dot == std::string::npos) {
++      labels.emplace_back(host.data() + start, host.size() - start);
++      break;
++    }
++    labels.emplace_back(host.data() + start, dot - start);
++    start = dot + 1;
++  }
++
++  if(labels.size() <= 2)
++    return host;
++
++  auto isIPv4 = labels.size() == 4 && std::all_of(labels.begin(), labels.end(), [](std::string_view lbl) {
++    return !lbl.empty() && std::all_of(lbl.begin(), lbl.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
++  });
++  if(isIPv4)
++    return host;
++
++  const auto &tld = labels.back();
++  const auto &sld = labels[labels.size() - 2];
++  static const std::array<std::string_view, 16> kSecondLevelSuffixes = {
++      "ac", "ad", "biz", "co", "com", "edu", "go", "gov",
++      "gr", "id", "info", "io", "ne", "net", "or", "org"
++  };
++  bool isTwoPartCcTld = tld.size() == 2 &&
++                        std::find(kSecondLevelSuffixes.begin(), kSecondLevelSuffixes.end(), sld) != kSecondLevelSuffixes.end();
++  size_t keep = (isTwoPartCcTld && labels.size() >= 3) ? 3 : 2;
++
++  std::string result{};
++  for(size_t i = labels.size() - keep; i < labels.size(); ++i) {
++    if(!result.empty())
++      result.push_back('.');
++    result.append(labels[i]);
++  }
++  return result;
++}
++
++std::string RestClient::GetCloudDisplayDomain() {
++  return ExtractRootDomain(GetCloudBaseUrl());
++}
++
+ const HttpOptions REST_OPTIONS = {.connectTimeout = std::chrono::seconds(5), .transferTimeout = std::chrono::seconds(10)};
+ 
+ std::string RestClient::CheckForUpdates(const std::string &product, const std::string &platform) {
+diff --git a/common/src/utils/RestClient.h b/common/src/utils/RestClient.h
+index 78b46e2..3ca73a6 100644
+--- a/common/src/utils/RestClient.h
++++ b/common/src/utils/RestClient.h
+@@ -49,6 +49,7 @@ struct CloudPairingPollResult {
+ class RestClient {
+ public:
+   static std::string CheckForUpdates(const std::string &product, const std::string &platform);
++  static std::string GetCloudDisplayDomain();
+ 
+   static CloudPairingPollResult PollCloudPairing(const std::string &pollSecret, HttpClient *client = nullptr);
+   static CloudUnlockResult RequestCloudUnlock(const std::string &cloudToken, HttpClient *client = nullptr);

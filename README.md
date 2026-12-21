@@ -15,6 +15,7 @@ Open-source, self-hosted Android companion app, Go VPS relay, and `MeisApps/pcbu
 - `desktop-patch/`
   - `custom-cloud-url.patch` — Configurable `cloudUrl` (`app_settings.json` / `PCBU_CLOUD_URL`)
   - `bt-fallback.patch` — Smart staggered Cloud → Bluetooth RFCOMM fallback + `devices set-bt` / `clear-bt` CLI
+  - `unlock-status.patch` — Detailed PAM/CLI unlock status showing root cloud domain (no subdomain/path prefix), target device name(s), and active transport (`Cloud`/`Bluetooth`)
 - `docker/` & `.devcontainer/` — Containerized Android SDK 35 + OpenJDK 17 + Gradle build environment
 - `scripts/`
   - `docker-dev.sh` — Run Go tests, Kotlin tests, C++↔Kotlin crypto interop checks, and Docker APK builds

@@ -1,0 +1,117 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BlowUnlock</string>
+
+    <!-- Navigation & Top Bar -->
+    <string name="tab_home">Trang chủ</string>
+    <string name="tab_logs">Nhật ký</string>
+    <string name="tab_logs_count">Nhật ký (%1$d)</string>
+    <string name="title_event_logs">Nhật ký sự kiện</string>
+    <string name="title_info">Thông tin</string>
+    <string name="action_info">Thông tin</string>
+    <string name="action_back">Quay lại</string>
+    <string name="action_copy_logs">Sao chép nhật ký</string>
+    <string name="action_clear_logs">Xóa nhật ký</string>
+    <string name="action_pair_pc">Ghép đôi PC</string>
+    <string name="action_save">Lưu</string>
+    <string name="action_cancel">Hủy</string>
+    <string name="action_pair">Ghép đôi</string>
+    <string name="action_deny">Từ chối</string>
+    <string name="action_verify">Xác thực</string>
+    <string name="action_reregister_fcm">Đăng ký lại FCM</string>
+    <string name="action_toggle_secret">Hiện/ẩn mã bí mật</string>
+    <string name="action_unpair_pc">Hủy ghép đôi PC</string>
+
+    <!-- Snackbars & Validation -->
+    <string name="msg_logs_copied">Đã sao chép nhật ký vào bộ nhớ tạm</string>
+    <string name="msg_logs_cleared">Đã xóa nhật ký</string>
+    <string name="msg_enter_vps_first">Vui lòng nhập và lưu URL VPS &amp; mã bí mật trước</string>
+    <string name="msg_save_vps_first">Vui lòng lưu URL VPS và mã bí mật trước</string>
+    <string name="msg_fcm_registered">Đã đăng ký mã FCM</string>
+    <string name="msg_fcm_sync_failed">Đồng bộ FCM thất bại</string>
+    <string name="msg_fcm_register_failed">Đăng ký FCM thất bại</string>
+    <string name="msg_fcm_wake_ready">FCM đã sẵn sàng — bạn có thể tắt WebSocket liên tục</string>
+    <string name="msg_firebase_imported">Đã nhập cấu hình Firebase (%1$s)</string>
+    <string name="msg_invalid_google_services">Tệp google-services.json không hợp lệ</string>
+    <string name="msg_bt_permission_required">Cần quyền Thiết bị ở gần để dùng Bluetooth dự phòng</string>
+    <string name="msg_url_must_start_https">URL phải bắt đầu bằng https://</string>
+    <string name="msg_vps_saved">Đã lưu cấu hình VPS</string>
+    <string name="msg_unpaired">Đã hủy ghép đôi %1$s</string>
+    <string name="msg_paired">Đã ghép đôi %1$s (%2$s)</string>
+    <string name="msg_pairing_failed">Ghép đôi thất bại</string>
+
+    <!-- Home Cards -->
+    <string name="fcm_title">Đánh thức bằng FCM (Tiết kiệm pin)</string>
+    <string name="fcm_subtitle_missing">Nhập tệp google-services.json bên dưới để bật</string>
+    <string name="fcm_subtitle_off">Đang tắt — bật để đánh thức máy mà không cần giữ kết nối 4G</string>
+    <string name="fcm_import_json">Nhập google-services.json</string>
+    <string name="fcm_replace_json">Thay thế google-services.json</string>
+
+    <string name="ws_title">WebSocket liên tục</string>
+    <string name="status_off">Đang tắt</string>
+
+    <string name="bt_title">Bluetooth dự phòng (Ngoại tuyến)</string>
+    <string name="bt_subtitle_off">Đang tắt — tự nghe Secure RFCOMM khi bật Bluetooth</string>
+
+    <string name="vps_title">VPS tự lưu trữ</string>
+    <string name="vps_url_label">URL VPS</string>
+    <string name="vps_url_placeholder">https://unlock.example.com</string>
+    <string name="vps_secret_label">Mã bí mật quản trị Relay</string>
+
+    <string name="paired_pcs_title">Máy tính đã ghép đôi (%1$d)</string>
+    <string name="paired_pcs_empty">Chưa có máy tính nào. Nhấn Ghép đôi PC để quét mã QR PulseUnlock Cloud.</string>
+    <string name="chip_hardware_biometric_key">Khóa sinh trắc học phần cứng</string>
+
+    <!-- Logs Tab -->
+    <string name="logs_empty">Chưa có sự kiện nào được ghi.</string>
+
+    <!-- Pairing Dialog & Biometric Seal -->
+    <string name="pair_dialog_title">Ghép đôi PC mới</string>
+    <string name="pair_dialog_description">Trong PulseUnlock trên máy tính hoặc CLI (`sudo pulseunlock pair`), chọn chế độ Cloud rồi quét mã QR hoặc dán mã ghép đôi.</string>
+    <string name="pair_scan_qr">Quét mã QR bằng Camera</string>
+    <string name="pair_paste_label">Hoặc dán mã ghép đôi / JSON QR</string>
+    <string name="biometric_required">Thiết bị này cần xác thực sinh trắc học mạnh</string>
+    <string name="biometric_keystore_failed">Không thể khởi tạo Android KeyStore</string>
+    <string name="biometric_missing_cipher">Thiếu đối tượng mã hóa đã xác thực</string>
+    <string name="biometric_seal_failed">Không thể khóa mã bí mật</string>
+    <string name="biometric_setup_canceled">Đã hủy thiết lập sinh trắc học: %1$s</string>
+    <string name="biometric_lock_title">Khóa bảo mật cho %1$s</string>
+    <string name="biometric_lock_subtitle">Xác thực sinh trắc học để gắn mã bí mật của PC này vào phần cứng</string>
+
+    <!-- Unlock Prompt Activity -->
+    <string name="prompt_title">Mở khóa %1$s?</string>
+    <string name="prompt_via">qua %1$s</string>
+    <string name="prompt_user">Người dùng: %1$s</string>
+    <string name="prompt_biometric_title">Mở khóa %1$s</string>
+    <string name="prompt_biometric_unavailable">Không thể dùng xác thực sinh trắc học mạnh</string>
+    <string name="prompt_key_invalidated">Khóa đã bị vô hiệu hóa; vui lòng ghép đôi lại PC</string>
+
+    <!-- Info Screen -->
+    <string name="info_tagline">Ứng dụng mở khóa PC bằng sinh trắc học, mã nguồn mở và tự lưu trữ, tương thích với PulseUnlock (pcbu-desktop).</string>
+    <string name="info_version">Phiên bản %1$s</string>
+    <string name="info_language_title">Ngôn ngữ</string>
+    <string name="info_language_subtitle">Chuyển đổi giữa Tiếng Anh và Tiếng Việt. Các ngôn ngữ hệ thống khác sẽ tự động dùng Tiếng Anh.</string>
+    <string name="lang_english">English</string>
+    <string name="lang_vietnamese">Tiếng Việt</string>
+
+    <string name="info_project_title">Dự án &amp; Nhà phát triển</string>
+    <string name="info_developer_label">Nhà phát triển</string>
+    <string name="info_developer_name">NanKill (NanKillBro)</string>
+    <string name="info_github_label">Kho mã nguồn GitHub</string>
+    <string name="info_github_value">github.com/NanKillBro/blowunlock</string>
+    <string name="info_license_note">Tự lưu trữ • Relay không biết nội dung • Mã hóa đầu cuối AES-256-GCM</string>
+    <string name="info_open_link_failed">Không thể mở liên kết</string>
+
+    <string name="info_sources_title">Nguồn &amp; Thư viện mã nguồn mở</string>
+    <string name="info_sources_upstream_desc">Ứng dụng máy tính gốc &amp; đặc tả giao thức (được vá để hỗ trợ URL Cloud tùy chỉnh và dự phòng Bluetooth).</string>
+    <string name="info_sources_section_android">Thư viện ứng dụng Android</string>
+    <string name="info_sources_section_relay">Thư viện VPS Relay (Go)</string>
+    <string name="info_src_compose_desc">Giao diện Android khai báo hiện đại &amp; màu động Material You.</string>
+    <string name="info_src_androidx_desc">BiometricPrompt (StrongBox/KeyStore), CameraX, ngôn ngữ riêng từng ứng dụng AppCompat, Lifecycle &amp; Core.</string>
+    <string name="info_src_okhttp_desc">Thư viện HTTPS &amp; WebSocket cho ghép đôi, đánh thức và phiên relay.</string>
+    <string name="info_src_zxing_desc">Quét mã QR mã nguồn mở thuần túy, không phụ thuộc ML Kit độc quyền.</string>
+    <string name="info_src_kotlinx_desc">Đồng bộ hóa bất đồng bộ và tuần tự hóa JSON.</string>
+    <string name="info_src_fcm_desc">Đánh thức bằng thông báo đẩy tiết kiệm pin (tùy chọn, tự dùng dự án Firebase của bạn).</string>
+    <string name="info_src_go_desc">Tệp nhị phân máy chủ Go 1.24 tĩnh với crypto, HTTP và RS256 JWT chuẩn.</string>
+    <string name="info_src_gorilla_desc">Lớp vận chuyển WebSocket relay kết nối giữa PC và điện thoại.</string>
+</resources>

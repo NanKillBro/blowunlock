@@ -42,6 +42,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -49,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import dev.blowunlock.app.R
 import dev.blowunlock.app.data.DeviceStore
 import dev.blowunlock.app.data.EventLogStore
 import dev.blowunlock.app.network.ActiveUnlockSession
@@ -233,7 +235,7 @@ class UnlockPromptActivity : AppCompatActivity() {
         val canAuth = BiometricManager.from(this)
             .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
         if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
-            Toast.makeText(this, "Strong biometric authentication unavailable", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, getString(R.string.prompt_biometric_unavailable), Toast.LENGTH_LONG).show()
             rejectAndFinish("APP_ERROR")
             return
         }
@@ -245,7 +247,11 @@ class UnlockPromptActivity : AppCompatActivity() {
             if (isFinishing || isDestroyed || responded) return@launch
 
             val cipher = cipherResult.getOrElse { e ->
-                Toast.makeText(this@UnlockPromptActivity, e.message ?: "Key invalidated; re-pair PC", Toast.LENGTH_LONG).show()
+                Toast.makeText(
+                    this@UnlockPromptActivity,
+                    e.message ?: getString(R.string.prompt_key_invalidated),
+                    Toast.LENGTH_LONG
+                ).show()
                 rejectAndFinish("NOT_PAIRED")
                 return@launch
             }
@@ -298,9 +304,9 @@ class UnlockPromptActivity : AppCompatActivity() {
         )
 
         val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("Unlock ${pc.pcName}")
+            .setTitle(getString(R.string.prompt_biometric_title, pc.pcName))
             .setSubtitle("${active.user} • ${active.program}")
-            .setNegativeButtonText("Deny")
+            .setNegativeButtonText(getString(R.string.action_deny))
             .setConfirmationRequired(false)
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .build()
@@ -363,14 +369,16 @@ private fun UnlockPromptScreen(
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Unlock $pcName?",
+                                text = stringResource(R.string.prompt_title, pcName),
                                 style = MaterialTheme.typography.titleLarge,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = listOf(pcOS, "via $transport").filter { it.isNotBlank() }.joinToString(" • "),
+                                text = listOf(pcOS, stringResource(R.string.prompt_via, transport))
+                                    .filter { it.isNotBlank() }
+                                    .joinToString(" • "),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -386,7 +394,7 @@ private fun UnlockPromptScreen(
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
-                                text = "User: $user",
+                                text = stringResource(R.string.prompt_user, user),
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
@@ -413,7 +421,7 @@ private fun UnlockPromptScreen(
                         ) {
                             Icon(Icons.Filled.Close, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.size(6.dp))
-                            Text("Deny")
+                            Text(stringResource(R.string.action_deny))
                         }
                         Button(
                             onClick = onApprove,
@@ -421,7 +429,7 @@ private fun UnlockPromptScreen(
                         ) {
                             Icon(Icons.Filled.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.size(6.dp))
-                            Text("Verify")
+                            Text(stringResource(R.string.action_verify))
                         }
                     }
                 }

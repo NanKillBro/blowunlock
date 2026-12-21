@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -28,6 +29,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Computer
@@ -40,6 +42,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CardDefaults
@@ -70,10 +73,12 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -81,6 +86,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.core.content.ContextCompat
+import dev.blowunlock.app.R
 import dev.blowunlock.app.data.DeviceStore
 import dev.blowunlock.app.data.EventLogStore
 import dev.blowunlock.app.data.PairedPc
@@ -203,14 +209,14 @@ class MainActivity : AppCompatActivity() {
         val canAuth = BiometricManager.from(this)
             .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
         if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
-            onError("Strong biometric authentication is required on this device")
+            onError(getString(R.string.biometric_required))
             return
         }
 
         val cipher = try {
             vault.createBiometricSealCipher(draft.deviceId)
         } catch (e: Exception) {
-            onError(e.message ?: "Failed to initialize Android KeyStore")
+            onError(e.message ?: getString(R.string.biometric_keystore_failed))
             return
         }
 
@@ -221,7 +227,7 @@ class MainActivity : AppCompatActivity() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                     val authedCipher = result.cryptoObject?.cipher
                     if (authedCipher == null) {
-                        onError("Missing authenticated cipher")
+                        onError(getString(R.string.biometric_missing_cipher))
                         return
                     }
                     try {
@@ -238,20 +244,20 @@ class MainActivity : AppCompatActivity() {
                         EventLogStore.log("PAIR", "Paired ${draft.pcName} (${draft.userName})")
                         onDone()
                     } catch (e: Exception) {
-                        onError(e.message ?: "Failed sealing secret key")
+                        onError(e.message ?: getString(R.string.biometric_seal_failed))
                     }
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    onError("Biometric setup canceled: $errString")
+                    onError(getString(R.string.biometric_setup_canceled, errString))
                 }
             }
         )
 
         val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("Lock key for ${draft.pcName}")
-            .setSubtitle("Verify biometric to bind this PC's secret to hardware")
-            .setNegativeButtonText("Cancel")
+            .setTitle(getString(R.string.biometric_lock_title, draft.pcName))
+            .setSubtitle(getString(R.string.biometric_lock_subtitle))
+            .setNegativeButtonText(getString(R.string.action_cancel))
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .build()
 
@@ -275,8 +281,13 @@ private fun MainScreen(
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
 
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var showInfo by rememberSaveable { mutableStateOf(false) }
     var fcmSupported by remember { mutableStateOf(initialFcmSupported) }
+
+    BackHandler(enabled = showInfo) {
+        showInfo = false
+    }
 
     val initialCfg = remember { store.loadConfig() }
     var vpsUrl by remember { mutableStateOf(initialCfg.vpsUrl) }
@@ -304,60 +315,101 @@ private fun MainScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(if (selectedTab == 0) "BlowUnlock" else "Event Logs") },
+                title = {
+                    Text(
+                        when {
+                            showInfo -> stringResource(R.string.title_info)
+                            selectedTab == 1 -> stringResource(R.string.title_event_logs)
+                            else -> stringResource(R.string.app_name)
+                        }
+                    )
+                },
+                navigationIcon = {
+                    if (showInfo) {
+                        IconButton(onClick = { showInfo = false }) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = stringResource(R.string.action_back)
+                            )
+                        }
+                    }
+                },
                 actions = {
-                    if (selectedTab == 1) {
+                    if (!showInfo && selectedTab == 1) {
                         IconButton(onClick = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cm.setPrimaryClip(ClipData.newPlainText("BlowUnlock Logs", EventLogStore.dumpText()))
-                            scope.launch { snackbar.showSnackbar("Logs copied to clipboard") }
+                            scope.launch { snackbar.showSnackbar(context.getString(R.string.msg_logs_copied)) }
                         }) {
-                            Icon(Icons.Filled.ContentCopy, contentDescription = "Copy logs")
+                            Icon(
+                                Icons.Filled.ContentCopy,
+                                contentDescription = stringResource(R.string.action_copy_logs)
+                            )
                         }
                         IconButton(onClick = {
                             EventLogStore.clear()
-                            scope.launch { snackbar.showSnackbar("Logs cleared") }
+                            scope.launch { snackbar.showSnackbar(context.getString(R.string.msg_logs_cleared)) }
                         }) {
-                            Icon(Icons.Filled.DeleteSweep, contentDescription = "Clear logs")
+                            Icon(
+                                Icons.Filled.DeleteSweep,
+                                contentDescription = stringResource(R.string.action_clear_logs)
+                            )
+                        }
+                    }
+                    if (!showInfo) {
+                        IconButton(onClick = { showInfo = true }) {
+                            Icon(
+                                imageVector = Icons.Outlined.Info,
+                                contentDescription = stringResource(R.string.action_info)
+                            )
                         }
                     }
                 }
             )
         },
         bottomBar = {
-            NavigationBar {
-                NavigationBarItem(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    icon = { Icon(Icons.Filled.Home, contentDescription = "Home") },
-                    label = { Text("Home") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                    icon = { Icon(Icons.Filled.ReceiptLong, contentDescription = "Logs") },
-                    label = { Text("Logs (${logEntries.size})") }
-                )
+            if (!showInfo) {
+                NavigationBar {
+                    NavigationBarItem(
+                        selected = selectedTab == 0,
+                        onClick = { selectedTab = 0 },
+                        icon = { Icon(Icons.Filled.Home, contentDescription = stringResource(R.string.tab_home)) },
+                        label = { Text(stringResource(R.string.tab_home)) }
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 1,
+                        onClick = { selectedTab = 1 },
+                        icon = { Icon(Icons.Filled.ReceiptLong, contentDescription = stringResource(R.string.tab_logs)) },
+                        label = { Text(stringResource(R.string.tab_logs_count, logEntries.size)) }
+                    )
+                }
             }
         },
         snackbarHost = { SnackbarHost(snackbar) },
         floatingActionButton = {
-            if (selectedTab == 0) {
+            if (!showInfo && selectedTab == 0) {
                 ExtendedFloatingActionButton(
                     onClick = {
                         if (vpsUrl.isBlank() || adminSecret.isBlank()) {
-                            scope.launch { snackbar.showSnackbar("Enter and save your VPS URL & secret first") }
+                            scope.launch { snackbar.showSnackbar(context.getString(R.string.msg_enter_vps_first)) }
                         } else {
                             showPairDialog = true
                         }
                     },
                     icon = { Icon(Icons.Filled.Add, contentDescription = null) },
-                    text = { Text("Pair PC") }
+                    text = { Text(stringResource(R.string.action_pair_pc)) }
                 )
             }
         }
     ) { innerPadding ->
-        if (selectedTab == 1) {
+        if (showInfo) {
+            InfoScreenContent(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+                onShowMessage = { msg -> scope.launch { snackbar.showSnackbar(msg) } }
+            )
+        } else if (selectedTab == 1) {
             LogsTabContent(
                 entries = logEntries,
                 modifier = Modifier
@@ -396,18 +448,18 @@ private fun MainScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "FCM Push Wake (Low Battery)",
+                                        text = stringResource(R.string.fcm_title),
                                         style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.SemiBold,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer
                                     )
                                     Text(
                                         text = if (!fcmSupported) {
-                                            "Import your google-services.json below to enable"
+                                            stringResource(R.string.fcm_subtitle_missing)
                                         } else if (fcmEnabled) {
                                             fcmDetail
                                         } else {
-                                            "Off — enable to wake without persistent 4G socket"
+                                            stringResource(R.string.fcm_subtitle_off)
                                         },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer
@@ -419,14 +471,14 @@ private fun MainScreen(
                                             scope.launch {
                                                 val res = FcmRegistrar.syncRegistration(context, store, relayClient)
                                                 snackbar.showSnackbar(
-                                                    if (res.isSuccess) "FCM token registered"
-                                                    else (res.exceptionOrNull()?.message ?: "FCM sync failed")
+                                                    if (res.isSuccess) context.getString(R.string.msg_fcm_registered)
+                                                    else (res.exceptionOrNull()?.message ?: context.getString(R.string.msg_fcm_sync_failed))
                                                 )
                                             }
                                         }) {
                                             Icon(
                                                 Icons.Filled.Refresh,
-                                                contentDescription = "Re-register FCM",
+                                                contentDescription = stringResource(R.string.action_reregister_fcm),
                                                 tint = MaterialTheme.colorScheme.onSecondaryContainer
                                             )
                                         }
@@ -436,7 +488,7 @@ private fun MainScreen(
                                         enabled = fcmSupported,
                                         onCheckedChange = { enable ->
                                             if (enable && (vpsUrl.isBlank() || adminSecret.isBlank())) {
-                                                scope.launch { snackbar.showSnackbar("Save your VPS URL and secret first") }
+                                                scope.launch { snackbar.showSnackbar(context.getString(R.string.msg_save_vps_first)) }
                                                 return@Switch
                                             }
                                             if (enable) store.saveConfig(vpsUrl, adminSecret)
@@ -446,9 +498,11 @@ private fun MainScreen(
                                                 if (enable) {
                                                     val res = FcmRegistrar.syncRegistration(context, store, relayClient)
                                                     if (res.isFailure) {
-                                                        snackbar.showSnackbar(res.exceptionOrNull()?.message ?: "FCM register failed")
+                                                        snackbar.showSnackbar(
+                                                            res.exceptionOrNull()?.message ?: context.getString(R.string.msg_fcm_register_failed)
+                                                        )
                                                     } else {
-                                                        snackbar.showSnackbar("FCM wake ready — you can turn off Persistent WebSocket")
+                                                        snackbar.showSnackbar(context.getString(R.string.msg_fcm_wake_ready))
                                                     }
                                                 } else {
                                                     FcmRegistrar.unregister(context, store, relayClient)
@@ -470,11 +524,15 @@ private fun MainScreen(
                                                 if (fcmEnabled && vpsUrl.isNotBlank() && adminSecret.isNotBlank()) {
                                                     FcmRegistrar.syncRegistration(context, store, relayClient)
                                                 }
-                                                snackbar.showSnackbar("Imported Firebase config (${imported.getOrNull()})")
+                                                snackbar.showSnackbar(
+                                                    context.getString(R.string.msg_firebase_imported, imported.getOrNull().orEmpty())
+                                                )
                                             }
                                         } else {
                                             scope.launch {
-                                                snackbar.showSnackbar(imported.exceptionOrNull()?.message ?: "Invalid google-services.json")
+                                                snackbar.showSnackbar(
+                                                    imported.exceptionOrNull()?.message ?: context.getString(R.string.msg_invalid_google_services)
+                                                )
                                             }
                                         }
                                     }
@@ -483,7 +541,11 @@ private fun MainScreen(
                             ) {
                                 Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.size(8.dp))
-                                Text(if (fcmSupported) "Replace google-services.json" else "Import google-services.json")
+                                Text(
+                                    stringResource(
+                                        if (fcmSupported) R.string.fcm_replace_json else R.string.fcm_import_json
+                                    )
+                                )
                             }
 
                             HorizontalDivider(color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.15f))
@@ -495,13 +557,13 @@ private fun MainScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "Persistent WebSocket",
+                                        text = stringResource(R.string.ws_title),
                                         style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.SemiBold,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer
                                     )
                                     Text(
-                                        text = if (wsEnabled) connDetail else "Off",
+                                        text = if (wsEnabled) connDetail else stringResource(R.string.status_off),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer
                                     )
@@ -510,7 +572,7 @@ private fun MainScreen(
                                     checked = wsEnabled,
                                     onCheckedChange = { enable ->
                                         if (enable && (vpsUrl.isBlank() || adminSecret.isBlank())) {
-                                            scope.launch { snackbar.showSnackbar("Save your VPS URL and secret first") }
+                                            scope.launch { snackbar.showSnackbar(context.getString(R.string.msg_save_vps_first)) }
                                         } else {
                                             if (enable) store.saveConfig(vpsUrl, adminSecret)
                                             wsEnabled = enable
@@ -540,14 +602,14 @@ private fun MainScreen(
                                             tint = MaterialTheme.colorScheme.onSecondaryContainer
                                         )
                                         Text(
-                                            text = "Bluetooth Fallback (Offline)",
+                                            text = stringResource(R.string.bt_title),
                                             style = MaterialTheme.typography.titleMedium,
                                             fontWeight = FontWeight.SemiBold,
                                             color = MaterialTheme.colorScheme.onSecondaryContainer
                                         )
                                     }
                                     Text(
-                                        text = if (btEnabled) btDetail else "Off — passive Secure RFCOMM when BT is on",
+                                        text = if (btEnabled) btDetail else stringResource(R.string.bt_subtitle_off),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer
                                     )
@@ -567,7 +629,7 @@ private fun MainScreen(
                                                     onSyncService()
                                                 } else {
                                                     scope.launch {
-                                                        snackbar.showSnackbar("Nearby devices permission is required for Bluetooth fallback")
+                                                        snackbar.showSnackbar(context.getString(R.string.msg_bt_permission_required))
                                                     }
                                                 }
                                             }
@@ -588,22 +650,22 @@ private fun MainScreen(
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Text(
-                                text = "Self-Hosted VPS",
+                                text = stringResource(R.string.vps_title),
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold
                             )
                             OutlinedTextField(
                                 value = vpsUrl,
                                 onValueChange = { vpsUrl = it },
-                                label = { Text("VPS URL") },
-                                placeholder = { Text("https://unlock.example.com") },
+                                label = { Text(stringResource(R.string.vps_url_label)) },
+                                placeholder = { Text(stringResource(R.string.vps_url_placeholder)) },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
                             OutlinedTextField(
                                 value = adminSecret,
                                 onValueChange = { adminSecret = it },
-                                label = { Text("Relay Admin Secret") },
+                                label = { Text(stringResource(R.string.vps_secret_label)) },
                                 singleLine = true,
                                 visualTransformation = if (secretVisible) {
                                     VisualTransformation.None
@@ -614,7 +676,7 @@ private fun MainScreen(
                                     IconButton(onClick = { secretVisible = !secretVisible }) {
                                         Icon(
                                             imageVector = if (secretVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                                            contentDescription = "Toggle secret visibility"
+                                            contentDescription = stringResource(R.string.action_toggle_secret)
                                         )
                                     }
                                 },
@@ -624,7 +686,7 @@ private fun MainScreen(
                                 onClick = {
                                     val trimmedUrl = vpsUrl.trim().trimEnd('/')
                                     if (!trimmedUrl.startsWith("https://") && !trimmedUrl.startsWith("http://")) {
-                                        scope.launch { snackbar.showSnackbar("URL must start with https://") }
+                                        scope.launch { snackbar.showSnackbar(context.getString(R.string.msg_url_must_start_https)) }
                                         return@Button
                                     }
                                     store.saveConfig(trimmedUrl, adminSecret)
@@ -636,12 +698,12 @@ private fun MainScreen(
                                         if (fcmEnabled && fcmSupported) {
                                             FcmRegistrar.syncRegistration(context, store, relayClient)
                                         }
-                                        snackbar.showSnackbar("VPS configuration saved")
+                                        snackbar.showSnackbar(context.getString(R.string.msg_vps_saved))
                                     }
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("Save")
+                                Text(stringResource(R.string.action_save))
                             }
                         }
                     }
@@ -649,7 +711,7 @@ private fun MainScreen(
 
                 item {
                     Text(
-                        text = "Paired Computers (${pairedPcs.size})",
+                        text = stringResource(R.string.paired_pcs_title, pairedPcs.size),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.padding(top = 4.dp)
@@ -660,7 +722,7 @@ private fun MainScreen(
                     item {
                         OutlinedCard(modifier = Modifier.fillMaxWidth()) {
                             Text(
-                                text = "No paired computers yet. Tap Pair PC to scan a PulseUnlock Cloud QR code.",
+                                text = stringResource(R.string.paired_pcs_empty),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(16.dp)
@@ -678,7 +740,7 @@ private fun MainScreen(
                                     EventLogStore.log("PAIR", "Unpaired ${removed.pcName}")
                                     scope.launch {
                                         relayClient.revokeCloudToken(vpsUrl, adminSecret, removed.cloudToken)
-                                        snackbar.showSnackbar("Unpaired ${removed.pcName}")
+                                        snackbar.showSnackbar(context.getString(R.string.msg_unpaired, removed.pcName))
                                     }
                                 }
                             }
@@ -718,7 +780,9 @@ private fun MainScreen(
                                     store.setServiceEnabled(true)
                                     onSyncService()
                                 }
-                                scope.launch { snackbar.showSnackbar("Paired ${draft.pcName} (${draft.userName})") }
+                                scope.launch {
+                                    snackbar.showSnackbar(context.getString(R.string.msg_paired, draft.pcName, draft.userName))
+                                }
                             },
                             { err ->
                                 scope.launch {
@@ -730,7 +794,7 @@ private fun MainScreen(
                     } catch (e: Exception) {
                         pairingBusy = false
                         EventLogStore.log("PAIR", "Pairing error: ${e.message ?: e.javaClass.simpleName}")
-                        snackbar.showSnackbar(e.message ?: "Pairing failed")
+                        snackbar.showSnackbar(e.message ?: context.getString(R.string.msg_pairing_failed))
                     }
                 }
             }
@@ -756,7 +820,7 @@ private fun LogsTabContent(
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
-                text = "No events logged yet.",
+                text = stringResource(R.string.logs_empty),
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -814,13 +878,13 @@ private fun PairedPcCard(
                 AssistChip(
                     onClick = {},
                     enabled = false,
-                    label = { Text("Hardware biometric key") }
+                    label = { Text(stringResource(R.string.chip_hardware_biometric_key)) }
                 )
             }
             IconButton(onClick = onRemove) {
                 Icon(
                     imageVector = Icons.Filled.Delete,
-                    contentDescription = "Unpair PC",
+                    contentDescription = stringResource(R.string.action_unpair_pc),
                     tint = MaterialTheme.colorScheme.error
                 )
             }

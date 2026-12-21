@@ -1,4 +1,117 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">BlowUnlock</string>
+
+    <!-- Navigation & Top Bar -->
+    <string name="tab_home">Home</string>
+    <string name="tab_logs">Logs</string>
+    <string name="tab_logs_count">Logs (%1$d)</string>
+    <string name="title_event_logs">Event Logs</string>
+    <string name="title_info">Information</string>
+    <string name="action_info">Information</string>
+    <string name="action_back">Back</string>
+    <string name="action_copy_logs">Copy logs</string>
+    <string name="action_clear_logs">Clear logs</string>
+    <string name="action_pair_pc">Pair PC</string>
+    <string name="action_save">Save</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_pair">Pair</string>
+    <string name="action_deny">Deny</string>
+    <string name="action_verify">Verify</string>
+    <string name="action_reregister_fcm">Re-register FCM</string>
+    <string name="action_toggle_secret">Toggle secret visibility</string>
+    <string name="action_unpair_pc">Unpair PC</string>
+
+    <!-- Snackbars & Validation -->
+    <string name="msg_logs_copied">Logs copied to clipboard</string>
+    <string name="msg_logs_cleared">Logs cleared</string>
+    <string name="msg_enter_vps_first">Enter and save your VPS URL &amp; secret first</string>
+    <string name="msg_save_vps_first">Save your VPS URL and secret first</string>
+    <string name="msg_fcm_registered">FCM token registered</string>
+    <string name="msg_fcm_sync_failed">FCM sync failed</string>
+    <string name="msg_fcm_register_failed">FCM register failed</string>
+    <string name="msg_fcm_wake_ready">FCM wake ready — you can turn off Persistent WebSocket</string>
+    <string name="msg_firebase_imported">Imported Firebase config (%1$s)</string>
+    <string name="msg_invalid_google_services">Invalid google-services.json</string>
+    <string name="msg_bt_permission_required">Nearby devices permission is required for Bluetooth fallback</string>
+    <string name="msg_url_must_start_https">URL must start with https://</string>
+    <string name="msg_vps_saved">VPS configuration saved</string>
+    <string name="msg_unpaired">Unpaired %1$s</string>
+    <string name="msg_paired">Paired %1$s (%2$s)</string>
+    <string name="msg_pairing_failed">Pairing failed</string>
+
+    <!-- Home Cards -->
+    <string name="fcm_title">FCM Push Wake (Low Battery)</string>
+    <string name="fcm_subtitle_missing">Import your google-services.json below to enable</string>
+    <string name="fcm_subtitle_off">Off — enable to wake without persistent 4G socket</string>
+    <string name="fcm_import_json">Import google-services.json</string>
+    <string name="fcm_replace_json">Replace google-services.json</string>
+
+    <string name="ws_title">Persistent WebSocket</string>
+    <string name="status_off">Off</string>
+
+    <string name="bt_title">Bluetooth Fallback (Offline)</string>
+    <string name="bt_subtitle_off">Off — passive Secure RFCOMM when BT is on</string>
+
+    <string name="vps_title">Self-Hosted VPS</string>
+    <string name="vps_url_label">VPS URL</string>
+    <string name="vps_url_placeholder">https://unlock.example.com</string>
+    <string name="vps_secret_label">Relay Admin Secret</string>
+
+    <string name="paired_pcs_title">Paired Computers (%1$d)</string>
+    <string name="paired_pcs_empty">No paired computers yet. Tap Pair PC to scan a PulseUnlock Cloud QR code.</string>
+    <string name="chip_hardware_biometric_key">Hardware biometric key</string>
+
+    <!-- Logs Tab -->
+    <string name="logs_empty">No events logged yet.</string>
+
+    <!-- Pairing Dialog & Biometric Seal -->
+    <string name="pair_dialog_title">Pair New PC</string>
+    <string name="pair_dialog_description">In PulseUnlock desktop or CLI (`sudo pulseunlock pair`), choose Cloud mode and scan the QR or paste the pairing code.</string>
+    <string name="pair_scan_qr">Scan QR with Camera</string>
+    <string name="pair_paste_label">Or paste pairing code / QR JSON</string>
+    <string name="biometric_required">Strong biometric authentication is required on this device</string>
+    <string name="biometric_keystore_failed">Failed to initialize Android KeyStore</string>
+    <string name="biometric_missing_cipher">Missing authenticated cipher</string>
+    <string name="biometric_seal_failed">Failed sealing secret key</string>
+    <string name="biometric_setup_canceled">Biometric setup canceled: %1$s</string>
+    <string name="biometric_lock_title">Lock key for %1$s</string>
+    <string name="biometric_lock_subtitle">Verify biometric to bind this PC\'s secret to hardware</string>
+
+    <!-- Unlock Prompt Activity -->
+    <string name="prompt_title">Unlock %1$s?</string>
+    <string name="prompt_via">via %1$s</string>
+    <string name="prompt_user">User: %1$s</string>
+    <string name="prompt_biometric_title">Unlock %1$s</string>
+    <string name="prompt_biometric_unavailable">Strong biometric authentication unavailable</string>
+    <string name="prompt_key_invalidated">Key invalidated; re-pair PC</string>
+
+    <!-- Info Screen -->
+    <string name="info_tagline">Open-source, self-hosted biometric PC unlock companion compatible with PulseUnlock (pcbu-desktop).</string>
+    <string name="info_version">Version %1$s</string>
+    <string name="info_language_title">Language</string>
+    <string name="info_language_subtitle">Toggle between English and Vietnamese. Other system languages fall back to English.</string>
+    <string name="lang_english">English</string>
+    <string name="lang_vietnamese">Tiếng Việt</string>
+
+    <string name="info_project_title">Project &amp; Developer</string>
+    <string name="info_developer_label">Developer</string>
+    <string name="info_developer_name">NanKill (NanKillBro)</string>
+    <string name="info_github_label">GitHub Repository</string>
+    <string name="info_github_value">github.com/NanKillBro/blowunlock</string>
+    <string name="info_license_note">Self-hosted • Zero-knowledge relay • End-to-end AES-256-GCM</string>
+    <string name="info_open_link_failed">Unable to open link</string>
+
+    <string name="info_sources_title">Sources &amp; Open-Source Credits</string>
+    <string name="info_sources_upstream_desc">Upstream desktop client &amp; protocol specification (patched with custom Cloud URL and Bluetooth fallback).</string>
+    <string name="info_sources_section_android">Android App Dependencies</string>
+    <string name="info_sources_section_relay">Go VPS Relay Dependencies</string>
+    <string name="info_src_compose_desc">Modern declarative Android UI &amp; Material You dynamic theming.</string>
+    <string name="info_src_androidx_desc">BiometricPrompt (StrongBox/KeyStore), CameraX, AppCompat per-app locales, Lifecycle &amp; Core.</string>
+    <string name="info_src_okhttp_desc">HTTPS &amp; WebSocket client for pairing, wake, and relay sessions.</string>
+    <string name="info_src_zxing_desc">Pure-FOSS QR code scanning with no proprietary ML Kit dependency.</string>
+    <string name="info_src_kotlinx_desc">Structured concurrency and JSON serialization.</string>
+    <string name="info_src_fcm_desc">Optional low-battery push wake (bring your own Firebase project).</string>
+    <string name="info_src_go_desc">Static Go 1.24 server binary with stdlib crypto, HTTP, and RS256 JWT.</string>
+    <string name="info_src_gorilla_desc">WebSocket relay transport connecting PC and phone sessions.</string>
 </resources>

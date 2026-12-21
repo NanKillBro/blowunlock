@@ -174,6 +174,7 @@ class MainActivity : AppCompatActivity() {
                     initialFcmSupported = FcmRegistrar.ensureInitialized(this),
                     onSyncService = { syncBackgroundService() },
                     onReconnectService = { sendServiceAction(RelayWakeService.ACTION_RECONNECT) },
+                    onRetryBt = { sendServiceAction(RelayWakeService.ACTION_RETRY_BT) },
                     onRequestBtPermission = { cb -> requestBtConnectPermission(cb) },
                     onRequestOverlayPermission = { cb -> requestOverlayPermission(cb) },
                     onPickGoogleServicesJson = { cb ->
@@ -234,18 +235,26 @@ class MainActivity : AppCompatActivity() {
             action = RelayWakeService.ACTION_SYNC
         }
         if (cfg.serviceEnabled || cfg.btFallbackEnabled) {
-            ContextCompat.startForegroundService(this, intent)
+            try {
+                ContextCompat.startForegroundService(this, intent)
+            } catch (e: Exception) {
+                EventLogStore.log("SVC", "Failed starting service from UI: ${e.javaClass.simpleName}: ${e.message}")
+            }
         } else {
-            startService(intent)
+            stopService(Intent(this, RelayWakeService::class.java))
         }
     }
 
     private fun sendServiceAction(action: String) {
         val intent = Intent(this, RelayWakeService::class.java).apply { this.action = action }
         if (action == RelayWakeService.ACTION_STOP) {
-            startService(intent)
+            stopService(Intent(this, RelayWakeService::class.java))
         } else {
-            ContextCompat.startForegroundService(this, intent)
+            try {
+                ContextCompat.startForegroundService(this, intent)
+            } catch (e: Exception) {
+                EventLogStore.log("SVC", "Failed sending $action to service: ${e.javaClass.simpleName}: ${e.message}")
+            }
         }
     }
 
@@ -325,6 +334,7 @@ private fun MainScreen(
     initialFcmSupported: Boolean,
     onSyncService: () -> Unit,
     onReconnectService: () -> Unit,
+    onRetryBt: () -> Unit,
     onRequestBtPermission: ((Boolean) -> Unit) -> Unit,
     onRequestOverlayPermission: ((Boolean) -> Unit) -> Unit,
     onPickGoogleServicesJson: ((String?) -> Unit) -> Unit,
@@ -345,6 +355,7 @@ private fun MainScreen(
     val initialCfg = remember { store.loadConfig() }
     var vpsUrl by remember { mutableStateOf(initialCfg.vpsUrl) }
     var adminSecret by remember { mutableStateOf(initialCfg.adminSecret) }
+    var hideVpsUrl by remember { mutableStateOf(initialCfg.hideVpsUrl) }
     var secretVisible by remember { mutableStateOf(false) }
     var wsEnabled by remember { mutableStateOf(initialCfg.serviceEnabled) }
     var btEnabled by remember { mutableStateOf(initialCfg.btFallbackEnabled) }
@@ -362,6 +373,22 @@ private fun MainScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasOverlayPerm = Settings.canDrawOverlays(context)
+                val cfg = store.loadConfig()
+                val needsSvc = cfg.serviceEnabled || cfg.btFallbackEnabled
+                val btAdapterOn = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager)
+                    ?.adapter?.isEnabled == true
+                val curBtStatus = BluetoothUnlockServer.btStatus.value
+                val btStale = cfg.btFallbackEnabled && (
+                    curBtStatus == "Off" ||
+                        (btAdapterOn && curBtStatus.startsWith("Waiting"))
+                    )
+                if (needsSvc && (!RelayWakeService.isRunning.value || btStale)) {
+                    EventLogStore.log(
+                        "SVC",
+                        "Resyncing service on UI resume (running=${RelayWakeService.isRunning.value}, ws=${cfg.serviceEnabled}, bt=${cfg.btFallbackEnabled}, btOn=$btAdapterOn, btStatus=$curBtStatus)"
+                    )
+                    onSyncService()
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -490,6 +517,7 @@ private fun MainScreen(
                 hasOverlayPerm = hasOverlayPerm,
                 autoBiometricLocked = autoBiometricLocked,
                 promptPosition = promptPosition,
+                hideVpsUrl = hideVpsUrl,
                 onToggleInstantPopupUnlocked = { enable ->
                     if (!enable) {
                         instantPopupUnlocked = false
@@ -519,6 +547,10 @@ private fun MainScreen(
                 onSelectPromptPosition = { pos ->
                     promptPosition = pos
                     store.setPromptPosition(pos)
+                },
+                onToggleHideVpsUrl = { hide ->
+                    hideVpsUrl = hide
+                    store.setHideVpsUrlEnabled(hide)
                 },
                 modifier = Modifier
                     .fillMaxSize()
@@ -729,28 +761,52 @@ private fun MainScreen(
                                         color = MaterialTheme.colorScheme.onSecondaryContainer
                                     )
                                 }
-                                Switch(
-                                    checked = btEnabled,
-                                    onCheckedChange = { enable ->
-                                        if (!enable) {
-                                            btEnabled = false
-                                            store.setBtFallbackEnabled(false)
-                                            onSyncService()
-                                        } else {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (btEnabled) {
+                                        IconButton(onClick = {
                                             onRequestBtPermission { granted ->
                                                 if (granted) {
-                                                    btEnabled = true
-                                                    store.setBtFallbackEnabled(true)
-                                                    onSyncService()
+                                                    onRetryBt()
+                                                    scope.launch {
+                                                        snackbar.showSnackbar(context.getString(R.string.msg_bt_restarting))
+                                                    }
                                                 } else {
                                                     scope.launch {
                                                         snackbar.showSnackbar(context.getString(R.string.msg_bt_permission_required))
                                                     }
                                                 }
                                             }
+                                        }) {
+                                            Icon(
+                                                Icons.Filled.Refresh,
+                                                contentDescription = stringResource(R.string.action_retry_bt),
+                                                tint = MaterialTheme.colorScheme.onSecondaryContainer
+                                            )
                                         }
                                     }
-                                )
+                                    Switch(
+                                        checked = btEnabled,
+                                        onCheckedChange = { enable ->
+                                            if (!enable) {
+                                                btEnabled = false
+                                                store.setBtFallbackEnabled(false)
+                                                onSyncService()
+                                            } else {
+                                                onRequestBtPermission { granted ->
+                                                    if (granted) {
+                                                        btEnabled = true
+                                                        store.setBtFallbackEnabled(true)
+                                                        onSyncService()
+                                                    } else {
+                                                        scope.launch {
+                                                            snackbar.showSnackbar(context.getString(R.string.msg_bt_permission_required))
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -775,6 +831,23 @@ private fun MainScreen(
                                 label = { Text(stringResource(R.string.vps_url_label)) },
                                 placeholder = { Text(stringResource(R.string.vps_url_placeholder)) },
                                 singleLine = true,
+                                visualTransformation = if (hideVpsUrl) {
+                                    PasswordVisualTransformation()
+                                } else {
+                                    VisualTransformation.None
+                                },
+                                trailingIcon = {
+                                    IconButton(onClick = {
+                                        val next = !hideVpsUrl
+                                        hideVpsUrl = next
+                                        store.setHideVpsUrlEnabled(next)
+                                    }) {
+                                        Icon(
+                                            imageVector = if (hideVpsUrl) Icons.Filled.Visibility else Icons.Filled.VisibilityOff,
+                                            contentDescription = stringResource(R.string.action_toggle_vps_url)
+                                        )
+                                    }
+                                },
                                 modifier = Modifier.fillMaxWidth()
                             )
                             OutlinedTextField(
@@ -923,9 +996,11 @@ private fun SettingsTabContent(
     hasOverlayPerm: Boolean,
     autoBiometricLocked: Boolean,
     promptPosition: PromptPosition,
+    hideVpsUrl: Boolean,
     onToggleInstantPopupUnlocked: (Boolean) -> Unit,
     onToggleAutoBiometricLocked: (Boolean) -> Unit,
     onSelectPromptPosition: (PromptPosition) -> Unit,
+    onToggleHideVpsUrl: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
@@ -1045,6 +1120,51 @@ private fun SettingsTabContent(
                                 Text(label)
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        item {
+            OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.privacy_settings_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.settings_hide_vps_url_title),
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = stringResource(
+                                    if (hideVpsUrl) {
+                                        R.string.settings_hide_vps_url_on
+                                    } else {
+                                        R.string.settings_hide_vps_url_off
+                                    }
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = hideVpsUrl,
+                            onCheckedChange = onToggleHideVpsUrl
+                        )
                     }
                 }
             }

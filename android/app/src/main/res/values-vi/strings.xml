@@ -21,6 +21,8 @@
     <string name="action_deny">Từ chối</string>
     <string name="action_verify">Xác thực</string>
     <string name="action_reregister_fcm">Đăng ký lại FCM</string>
+    <string name="action_retry_bt">Thử lại Bluetooth</string>
+    <string name="action_toggle_vps_url">Hiện/ẩn URL VPS</string>
     <string name="action_toggle_secret">Hiện/ẩn mã bí mật</string>
     <string name="action_unpair_pc">Hủy ghép đôi PC</string>
 
@@ -36,6 +38,7 @@
     <string name="msg_firebase_imported">Đã nhập cấu hình Firebase (%1$s)</string>
     <string name="msg_invalid_google_services">Tệp google-services.json không hợp lệ</string>
     <string name="msg_bt_permission_required">Cần quyền Thiết bị ở gần để dùng Bluetooth dự phòng</string>
+    <string name="msg_bt_restarting">Đang khởi động lại trình nghe Bluetooth…</string>
     <string name="msg_overlay_permission_required">Cần quyền Hiển thị trên ứng dụng khác để bật cửa sổ xác thực tức thì khi mở khóa</string>
     <string name="msg_url_must_start_https">URL phải bắt đầu bằng https://</string>
     <string name="msg_vps_saved">Đã lưu cấu hình VPS</string>
@@ -68,6 +71,11 @@
     <string name="prompt_position_top">Trên</string>
     <string name="prompt_position_center">Giữa</string>
     <string name="prompt_position_bottom">Dưới</string>
+
+    <string name="privacy_settings_title">Quyền riêng tư</string>
+    <string name="settings_hide_vps_url_title">Ẩn URL VPS</string>
+    <string name="settings_hide_vps_url_on">Đang bật — che URL VPS trên màn hình chính</string>
+    <string name="settings_hide_vps_url_off">Đang tắt — hiển thị rõ URL VPS</string>
 
     <string name="vps_title">VPS tự lưu trữ</string>
     <string name="vps_url_label">URL VPS</string>

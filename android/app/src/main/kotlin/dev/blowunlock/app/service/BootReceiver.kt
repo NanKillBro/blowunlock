@@ -19,7 +19,11 @@ class BootReceiver : BroadcastReceiver() {
             val svc = Intent(context, RelayWakeService::class.java).apply {
                 action = RelayWakeService.ACTION_SYNC
             }
-            ContextCompat.startForegroundService(context, svc)
+            try {
+                ContextCompat.startForegroundService(context, svc)
+            } catch (e: Exception) {
+                EventLogStore.log("SYS", "Boot service start failed: ${e.javaClass.simpleName}: ${e.message}")
+            }
         }
     }
 }

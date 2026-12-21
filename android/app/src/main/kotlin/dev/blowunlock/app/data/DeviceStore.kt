@@ -51,7 +51,8 @@ data class ServerConfig(
     val fcmToken: String,
     val instantPopupUnlocked: Boolean,
     val autoBiometricLocked: Boolean,
-    val promptPosition: PromptPosition
+    val promptPosition: PromptPosition,
+    val hideVpsUrl: Boolean
 )
 
 class DeviceStore(
@@ -75,6 +76,7 @@ class DeviceStore(
         private const val KEY_INSTANT_POPUP_UNLOCKED = "instant_popup_unlocked"
         private const val KEY_AUTO_BIOMETRIC_LOCKED = "auto_biometric_locked"
         private const val KEY_PROMPT_POSITION = "prompt_position"
+        private const val KEY_HIDE_VPS_URL = "hide_vps_url"
     }
 
     fun getOrCreatePhoneId(): String {
@@ -95,6 +97,8 @@ class DeviceStore(
     fun getPromptPosition(): PromptPosition =
         PromptPosition.fromKey(prefs.getString(KEY_PROMPT_POSITION, PromptPosition.TOP.key))
 
+    fun isHideVpsUrlEnabled(): Boolean = prefs.getBoolean(KEY_HIDE_VPS_URL, false)
+
     fun loadConfig(): ServerConfig {
         val url = prefs.getString(KEY_VPS_URL, "") ?: ""
         val ct = prefs.getString(KEY_ADMIN_CT, null)
@@ -114,7 +118,8 @@ class DeviceStore(
             fcmToken = prefs.getString(KEY_FCM_TOKEN, "") ?: "",
             instantPopupUnlocked = prefs.getBoolean(KEY_INSTANT_POPUP_UNLOCKED, false),
             autoBiometricLocked = prefs.getBoolean(KEY_AUTO_BIOMETRIC_LOCKED, true),
-            promptPosition = getPromptPosition()
+            promptPosition = getPromptPosition(),
+            hideVpsUrl = prefs.getBoolean(KEY_HIDE_VPS_URL, false)
         )
     }
 
@@ -157,6 +162,10 @@ class DeviceStore(
 
     fun setPromptPosition(position: PromptPosition) {
         prefs.edit().putString(KEY_PROMPT_POSITION, position.key).apply()
+    }
+
+    fun setHideVpsUrlEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_HIDE_VPS_URL, enabled).apply()
     }
 
     fun getFirebaseConfig(): FirebaseClientConfig? {

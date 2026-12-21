@@ -18,6 +18,7 @@ import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.Process
 import androidx.core.app.NotificationCompat
 import dev.blowunlock.app.data.DeviceStore
 import dev.blowunlock.app.data.EventLogStore
@@ -59,10 +60,12 @@ class RelayWakeService : Service() {
         const val ACTION_STOP = "dev.blowunlock.STOP"
         const val ACTION_RECONNECT = "dev.blowunlock.RECONNECT"
         const val ACTION_SYNC = "dev.blowunlock.SYNC"
+        const val ACTION_RETRY_BT = "dev.blowunlock.RETRY_BT"
 
         private const val CHANNEL_SERVICE = "blowunlock_service"
         private const val NOTIF_SERVICE_ID = 101
 
+        val isRunning = MutableStateFlow(false)
         val status = MutableStateFlow(ConnectionStatus.STOPPED)
         val statusDetail = MutableStateFlow("Stopped")
     }
@@ -124,17 +127,21 @@ class RelayWakeService : Service() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
                 BluetoothAdapter.ACTION_STATE_CHANGED -> {
+                    val prevState = intent.getIntExtra(BluetoothAdapter.EXTRA_PREVIOUS_STATE, BluetoothAdapter.ERROR)
                     val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
-                    if (!store.loadConfig().btFallbackEnabled) return
+                    val enabled = store.loadConfig().btFallbackEnabled
+                    EventLogStore.log(
+                        "BT",
+                        "System Bluetooth state ${BluetoothUnlockServer.adapterStateName(prevState)} -> ${BluetoothUnlockServer.adapterStateName(state)} (fallback=$enabled)"
+                    )
+                    if (!enabled) return
                     when (state) {
                         BluetoothAdapter.STATE_ON -> {
-                            EventLogStore.log("BT", "System Bluetooth turned ON; starting RFCOMM listener")
-                            btServer.start()
+                            btServer.restart("system Bluetooth ON")
                             refreshServiceNotification()
                         }
                         BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> {
-                            EventLogStore.log("BT", "System Bluetooth turned OFF; pausing RFCOMM listener")
-                            btServer.stop()
+                            btServer.pause("system Bluetooth ${BluetoothUnlockServer.adapterStateName(state)}")
                             refreshServiceNotification()
                         }
                     }
@@ -156,63 +163,106 @@ class RelayWakeService : Service() {
         EventLogStore.init(applicationContext)
         store = DeviceStore(applicationContext)
         connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        btServer = BluetoothUnlockServer(applicationContext, store, scope) { session ->
+        btServer = BluetoothUnlockServer(
+            context = applicationContext,
+            store = store,
+            scope = scope,
+            onStatusChanged = { refreshServiceNotification() }
+        ) { session ->
             UnlockPromptLauncher.present(applicationContext, store, session)
         }
         createChannels()
-        EventLogStore.log("SVC", "RelayWakeService created")
+        isRunning.value = true
+        EventLogStore.log("SVC", "RelayWakeService created (pid=${Process.myPid()})")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val actionName = intent?.action ?: "null/STICKY"
+        EventLogStore.log("SVC", "onStartCommand(action=$actionName, startId=$startId)")
         when (intent?.action) {
             ACTION_STOP -> {
                 store.setServiceEnabled(false)
                 store.setBtFallbackEnabled(false)
-                teardownAll()
+                teardownAll("ACTION_STOP")
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_RECONNECT -> {
                 backoffMs = 1_000L
                 stopWebSocketOnly(reason = "reconnecting")
-                syncTransports()
+                syncTransports(actionName = actionName)
+            }
+            ACTION_RETRY_BT -> {
+                EventLogStore.log("BT", "Manual Bluetooth listener retry requested")
+                syncTransports(actionName = actionName, forceBtRestart = true)
             }
             ACTION_START -> {
                 store.setServiceEnabled(true)
-                syncTransports()
+                syncTransports(actionName = actionName)
             }
             ACTION_SYNC, null -> {
-                syncTransports()
+                syncTransports(actionName = actionName)
             }
         }
         return START_STICKY
     }
 
+    override fun onTimeout(startId: Int) {
+        EventLogStore.log("SVC", "Foreground service timeout (startId=$startId); stopping cleanly")
+        teardownAll("FGS timeout")
+        stopSelf(startId)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        EventLogStore.log("SVC", "Foreground service timeout (startId=$startId, fgsType=$fgsType); stopping cleanly")
+        teardownAll("FGS timeout")
+        stopSelf(startId)
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val cfg = store.loadConfig()
+        EventLogStore.log(
+            "SVC",
+            "App task removed from recents (ws=${cfg.serviceEnabled}, bt=${cfg.btFallbackEnabled}, btStatus=${BluetoothUnlockServer.btStatus.value})"
+        )
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
-        EventLogStore.log("SVC", "RelayWakeService destroyed")
-        teardownAll()
+        val cfg = store.loadConfig()
+        EventLogStore.log("SVC", "RelayWakeService destroyed (ws=${cfg.serviceEnabled}, bt=${cfg.btFallbackEnabled})")
+        isRunning.value = false
+        teardownAll("service destroyed")
         scope.cancel()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun syncTransports() {
+    private fun syncTransports(actionName: String = "sync", forceBtRestart: Boolean = false) {
         val cfg = store.loadConfig()
         if (!cfg.serviceEnabled && !cfg.btFallbackEnabled) {
             EventLogStore.log("SVC", "No background transport active; stopping service")
-            teardownAll()
+            teardownAll("no transport enabled")
             stopSelf()
             return
         }
 
-        startForegroundCompat(cfg.btFallbackEnabled)
+        if (!startForegroundCompat(cfg.serviceEnabled, cfg.btFallbackEnabled, actionName)) {
+            teardownAll("startForeground failed")
+            stopSelf()
+            return
+        }
         registerSystemReceivers()
 
         if (cfg.btFallbackEnabled) {
-            btServer.start()
+            if (forceBtRestart) {
+                btServer.restart("manual retry")
+            } else {
+                btServer.start(reason = actionName)
+            }
         } else {
-            btServer.stop()
+            btServer.stop("disabled")
         }
 
         if (cfg.serviceEnabled) {
@@ -243,9 +293,9 @@ class RelayWakeService : Service() {
         }
     }
 
-    private fun teardownAll() {
-        stopWebSocketOnly()
-        btServer.stop()
+    private fun teardownAll(reason: String = "teardown") {
+        stopWebSocketOnly(reason = reason)
+        btServer.stop(reason = reason)
         unregisterNetworkWatcher()
         unregisterSystemReceivers()
     }
@@ -258,7 +308,8 @@ class RelayWakeService : Service() {
         try {
             connectivityManager.registerNetworkCallback(req, networkCallback)
             netRegistered = true
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            EventLogStore.log("NET", "Failed registering network callback: ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
@@ -285,7 +336,8 @@ class RelayWakeService : Service() {
                 registerReceiver(systemReceiver, filter)
             }
             receiversRegistered = true
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            EventLogStore.log("SVC", "Failed registering system receivers: ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
@@ -463,17 +515,37 @@ class RelayWakeService : Service() {
         }
     }
 
-    private fun startForegroundCompat(includeBt: Boolean) {
+    private fun startForegroundCompat(includeWs: Boolean, includeBt: Boolean, actionName: String): Boolean {
         val notif = buildServiceNotification(buildSummaryText())
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val fgsType = if (includeBt && BluetoothUnlockServer.hasConnectPermission(this)) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        var fgsLabel = "default"
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                var fgsType = 0
+                val labels = mutableListOf<String>()
+                if (includeWs) {
+                    fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+                    labels.add("remoteMessaging")
+                }
+                if (includeBt && BluetoothUnlockServer.hasConnectPermission(this)) {
+                    fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                    labels.add("connectedDevice")
+                }
+                if (fgsType == 0) {
+                    fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+                    labels.add("remoteMessaging(fallback)")
+                }
+                fgsLabel = labels.joinToString("|")
+                startForeground(NOTIF_SERVICE_ID, notif, fgsType)
             } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                startForeground(NOTIF_SERVICE_ID, notif)
             }
-            startForeground(NOTIF_SERVICE_ID, notif, fgsType)
-        } else {
-            startForeground(NOTIF_SERVICE_ID, notif)
+            true
+        } catch (e: Exception) {
+            EventLogStore.log(
+                "SVC",
+                "startForeground failed (type=$fgsLabel, action=$actionName): ${e.javaClass.simpleName}: ${e.message}"
+            )
+            false
         }
     }
 
@@ -486,10 +558,14 @@ class RelayWakeService : Service() {
     }
 
     private fun refreshServiceNotification() {
+        if (!isRunning.value) return
         val cfg = store.loadConfig()
         if (!cfg.serviceEnabled && !cfg.btFallbackEnabled) return
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_SERVICE_ID, buildServiceNotification(buildSummaryText()))
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIF_SERVICE_ID, buildServiceNotification(buildSummaryText()))
+        } catch (_: Exception) {
+        }
     }
 
     private fun buildServiceNotification(text: String): Notification {

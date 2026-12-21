@@ -42,6 +42,8 @@
     <string name="msg_overlay_permission_required">Cần quyền Hiển thị trên ứng dụng khác để bật cửa sổ xác thực tức thì khi mở khóa</string>
     <string name="msg_url_must_start_https">URL phải bắt đầu bằng https://</string>
     <string name="msg_vps_saved">Đã lưu cấu hình VPS</string>
+    <string name="msg_device_name_saved">Đã lưu tên thiết bị</string>
+    <string name="msg_device_name_reset">Đã đặt lại về tên mặc định của máy</string>
     <string name="msg_unpaired">Đã hủy ghép đôi %1$s</string>
     <string name="msg_paired">Đã ghép đôi %1$s (%2$s)</string>
     <string name="msg_pairing_failed">Ghép đôi thất bại</string>
@@ -76,6 +78,10 @@
     <string name="settings_hide_vps_url_title">Ẩn URL VPS</string>
     <string name="settings_hide_vps_url_on">Đang bật — che URL VPS trên màn hình chính</string>
     <string name="settings_hide_vps_url_off">Đang tắt — hiển thị rõ URL VPS</string>
+
+    <string name="device_identity_title">Định danh thiết bị</string>
+    <string name="settings_device_name_label">Tên thiết bị</string>
+    <string name="settings_device_name_note">Hiển thị trên PC khi mở khóa. Tên này chỉ được lưu khi ghép đôi PC mới (với PC đã ghép đôi, dùng `pulseunlock devices rename`).</string>
 
     <string name="vps_title">VPS tự lưu trữ</string>
     <string name="vps_url_label">URL VPS</string>

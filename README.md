@@ -15,7 +15,7 @@ Open-source, self-hosted Android companion app, Go VPS relay, and `MeisApps/pcbu
 - `desktop-patch/`
   - `custom-cloud-url.patch` — Configurable `cloudUrl` (`app_settings.json` / `PCBU_CLOUD_URL`)
   - `bt-fallback.patch` — Smart staggered Cloud → Bluetooth RFCOMM fallback + `devices set-bt` / `clear-bt` CLI
-  - `unlock-status.patch` — Detailed PAM/CLI unlock status showing root cloud domain (no subdomain/path prefix), target device name(s), and active transport (`Cloud`/`Bluetooth`)
+  - `unlock-status.patch` — Detailed PAM/CLI unlock status showing root cloud domain (toggleable via `showCloudDomain`), target device name(s), active transport (`Cloud`/`Bluetooth`), and `devices rename` CLI
 - `docker/` & `.devcontainer/` — Containerized Android SDK 35 + OpenJDK 17 + Gradle build environment
 - `scripts/`
   - `docker-dev.sh` — Run Go tests, Kotlin tests, C++↔Kotlin crypto interop checks, and Docker APK builds
@@ -97,10 +97,14 @@ Install `BlowUnlock.apk` (or build cleanly with `./scripts/docker-dev.sh android
    # With Bluetooth fallback attached right away:
    sudo pulseunlock pair --method cloud --bt-address XX:XX:XX:XX:XX:XX
 
-   # Or attach/clear Bluetooth fallback later without re-pairing:
+   # Or attach/clear Bluetooth fallback or rename a paired phone later without re-pairing:
    sudo pulseunlock devices list
+   sudo pulseunlock devices rename <DEVICE_ID_PREFIX> "My Phone"
    sudo pulseunlock devices set-bt <DEVICE_ID_PREFIX> XX:XX:XX:XX:XX:XX
    sudo pulseunlock devices clear-bt <DEVICE_ID_PREFIX>
+
+   # Optional: hide the root cloud domain in PAM/CLI unlock status:
+   sudo pulseunlock config set showCloudDomain off
    ```
 5. Test unlock:
    ```bash

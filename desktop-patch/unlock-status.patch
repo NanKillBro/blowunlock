@@ -1,3 +1,77 @@
+diff --git a/cli/src/cli/Cli.cpp b/cli/src/cli/Cli.cpp
+index 976bc04..c20df4e 100644
+--- a/cli/src/cli/Cli.cpp
++++ b/cli/src/cli/Cli.cpp
+@@ -100,6 +100,7 @@ Pairing:
+     --legacy                          Use legacy pairing (not with cloud)
+     --bt-address <address>            Phone's Bluetooth address (with bt, or as cloud fallback)
+   devices [list]                      List paired devices
++  devices rename <id> <name>          Rename a paired device
+   devices set-bt <id> <mac>           Set Bluetooth fallback MAC on a paired device
+   devices clear-bt <id>               Clear Bluetooth fallback MAC on a paired device
+   devices remove <id> [--yes]         Remove a paired device (ID prefixes work)
+diff --git a/cli/src/commands/DeviceCommands.cpp b/cli/src/commands/DeviceCommands.cpp
+index c93da31..e1adf81 100644
+--- a/cli/src/commands/DeviceCommands.cpp
++++ b/cli/src/commands/DeviceCommands.cpp
+@@ -35,6 +35,20 @@ int DeviceCommands::Devices(const std::vector<std::string> &args) {
+                 << std::endl;
+     return 0;
+   }
++  if(action == "rename") {
++    cmd.ExpectArgs(3, 3);
++    auto device = FindDevice(cmd.GetArg(1));
++    auto newName = StringUtils::Trim(cmd.GetArg(2));
++    if(newName.empty())
++      throw std::invalid_argument("Device name cannot be empty.");
++    if(newName.size() > 64)
++      throw std::invalid_argument("Device name must be 64 characters or fewer.");
++    auto oldName = device.deviceName;
++    device.deviceName = newName;
++    PairedDevicesStorage::AddDevice(device);
++    std::cout << fmt::format("Renamed '{}' to '{}'.", oldName, newName) << std::endl;
++    return 0;
++  }
+   if(action == "set-bt") {
+     cmd.ExpectArgs(3, 3);
+     auto device = FindDevice(cmd.GetArg(1));
+diff --git a/cli/src/commands/SettingsCommands.cpp b/cli/src/commands/SettingsCommands.cpp
+index 5314395..8c1f98d 100644
+--- a/cli/src/commands/SettingsCommands.cpp
++++ b/cli/src/commands/SettingsCommands.cpp
+@@ -141,7 +141,7 @@ int SettingsCommands::DebugLog(const std::vector<std::string> &args) {
+ 
+ std::vector<std::string> SettingsCommands::GetConfigKeys() {
+   return {"machineID",         "installedVersion", "language",           "serverIP",           "serverMAC",           "pairingDiscoveryPort",
+-          "pairingServerPort", "unlockServerPort", "clientSocketTimeout", "clientConnectTimeout", "clientConnectRetries"};
++          "pairingServerPort", "unlockServerPort", "clientSocketTimeout", "clientConnectTimeout", "clientConnectRetries", "showCloudDomain"};
+ }
+ 
+ std::string SettingsCommands::GetConfigValue(const PCBUAppStorage &settings, const std::string &key) {
+@@ -167,6 +167,8 @@ std::string SettingsCommands::GetConfigValue(const PCBUAppStorage &settings, con
+     return std::to_string(settings.clientConnectTimeout);
+   if(key == "clientConnectRetries")
+     return std::to_string(settings.clientConnectRetries);
++  if(key == "showCloudDomain")
++    return settings.showCloudDomain ? "on" : "off";
+   throw std::invalid_argument(fmt::format("Unknown key '{}'.", key));
+ }
+ 
+@@ -212,6 +214,14 @@ void SettingsCommands::SetConfigValue(PCBUAppStorage &settings, const std::strin
+     settings.clientConnectTimeout = ParseNumber<uint32_t>(key, value);
+   } else if(key == "clientConnectRetries") {
+     settings.clientConnectRetries = ParseNumber<uint32_t>(key, value);
++  } else if(key == "showCloudDomain") {
++    auto lower = StringUtils::ToLower(value);
++    if(lower == "on" || lower == "true" || lower == "1")
++      settings.showCloudDomain = true;
++    else if(lower == "off" || lower == "false" || lower == "0")
++      settings.showCloudDomain = false;
++    else
++      throw std::invalid_argument("Use on or off.");
+   } else if(key == "machineID" || key == "installedVersion") {
+     throw std::invalid_argument(fmt::format("'{}' is read-only.", key));
+   } else {
 diff --git a/common/src/connection/unlock/BaseUnlockConnection.cpp b/common/src/connection/unlock/BaseUnlockConnection.cpp
 index 7997c38..95762a5 100644
 --- a/common/src/connection/unlock/BaseUnlockConnection.cpp
@@ -54,7 +128,7 @@ index f52c0ba..118a937 100644
    std::string m_AuthUser{};
    std::string m_AuthProgram{};
 diff --git a/common/src/handler/UnlockHandler.cpp b/common/src/handler/UnlockHandler.cpp
-index 3d41bd2..9eac409 100644
+index 3d41bd2..ed1b7cc 100644
 --- a/common/src/handler/UnlockHandler.cpp
 +++ b/common/src/handler/UnlockHandler.cpp
 @@ -9,6 +9,7 @@
@@ -235,10 +309,10 @@ index 3d41bd2..9eac409 100644
    if(message.empty() || message == m_StatusMessage)
      return;
    m_StatusMessage = message;
-@@ -195,6 +297,15 @@ void UnlockHandler::PrintStatus(const std::string &message) {
- 
+@@ -196,6 +298,15 @@ void UnlockHandler::PrintStatus(const std::string &message) {
  UnlockResult UnlockHandler::GetResult(const std::string &authUser, const std::string &authProgram, const std::vector<std::string> &deviceIds,
                                        std::atomic<bool> *isRunning) {
+   auto settings = AppSettings::Get();
 +  {
 +    std::lock_guard lock(m_StatusMutex);
 +    m_StatusPhase = UnlockPhase::FINISHED;
@@ -246,11 +320,11 @@ index 3d41bd2..9eac409 100644
 +    m_StatusMessage.clear();
 +    m_UnlockingDevices.clear();
 +    m_StatusDone = false;
-+    m_CloudDomain = RestClient::GetCloudDisplayDomain();
++    m_CloudDomain = settings.showCloudDomain ? RestClient::GetCloudDisplayDomain() : std::string{};
 +  }
-   auto settings = AppSettings::Get();
    auto devices = PairedDevicesStorage::GetDevicesForUser(authUser);
    auto hasTCPServer = false;
+   if(!deviceIds.empty())
 @@ -282,7 +393,10 @@ UnlockResult UnlockHandler::GetResult(const std::string &authUser, const std::st
        }
        if(isFinalResult) {
@@ -298,6 +372,46 @@ index c82274d..3a8d1a7 100644
    bool m_StatusDone{};
  };
  
+diff --git a/common/src/storage/AppSettings.cpp b/common/src/storage/AppSettings.cpp
+index 42ce1ad..820ddb2 100644
+--- a/common/src/storage/AppSettings.cpp
++++ b/common/src/storage/AppSettings.cpp
+@@ -89,6 +89,7 @@ PCBUAppStorage AppSettings::Load() {
+ #endif
+     settings.macLoginScreen = json.value("macLoginScreen", defaults.macLoginScreen);
+     settings.cloudUrl = json.value("cloudUrl", defaults.cloudUrl);
++    settings.showCloudDomain = json.value("showCloudDomain", defaults.showCloudDomain);
+     if(!json.contains("machineID"))
+       Write(settings);
+     return settings;
+@@ -120,6 +121,7 @@ PCBUAppStorage AppSettings::LoadDefaults() {
+ #endif
+   def.macLoginScreen = true;
+   def.cloudUrl = "";
++  def.showCloudDomain = true;
+   return def;
+ }
+ 
+@@ -150,6 +152,7 @@ void AppSettings::Write(const PCBUAppStorage &storage) {
+         {"unixSetPasswordPAM", storage.unixSetPasswordPAM},
+         {"macLoginScreen", storage.macLoginScreen},
+         {"cloudUrl", storage.cloudUrl},
++        {"showCloudDomain", storage.showCloudDomain},
+     };
+     auto baseDir = GetBaseDir();
+     if(!std::filesystem::exists(baseDir))
+diff --git a/common/src/storage/AppSettings.h b/common/src/storage/AppSettings.h
+index e0e0449..d5a0fcc 100644
+--- a/common/src/storage/AppSettings.h
++++ b/common/src/storage/AppSettings.h
+@@ -26,6 +26,7 @@ struct PCBUAppStorage {
+   bool unixSetPasswordPAM{};
+   bool macLoginScreen{};
+   std::string cloudUrl{};
++  bool showCloudDomain{true};
+ };
+ 
+ class AppSettings {
 diff --git a/common/src/utils/RestClient.cpp b/common/src/utils/RestClient.cpp
 index 8f73e5d..5e5e833 100644
 --- a/common/src/utils/RestClient.cpp

@@ -134,7 +134,8 @@ class RelaySessionClient(
         vpsUrl: String,
         adminSecret: String,
         phoneId: String,
-        qr: PairingQrData
+        qr: PairingQrData,
+        deviceName: String = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
     ): PairingDraft = withContext(Dispatchers.IO) {
         val claimBody = ProtocolJson.codec.encodeToString(
             ClaimPairingRequest(serverId = qr.serverId, phoneId = phoneId)
@@ -171,7 +172,7 @@ class RelaySessionClient(
                 val initPacket = PacketPairInit(
                     protoVersion = ProtocolVersions.PAIRING,
                     deviceUUID = phoneId,
-                    deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+                    deviceName = deviceName.trim().ifBlank { "${Build.MANUFACTURER} ${Build.MODEL}".trim() },
                     cloudToken = claimResp.cloudToken
                 )
                 val initJson = ProtocolJson.codec.encodeToString(initPacket)

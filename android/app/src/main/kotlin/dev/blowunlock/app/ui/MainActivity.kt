@@ -356,6 +356,8 @@ private fun MainScreen(
     var vpsUrl by remember { mutableStateOf(initialCfg.vpsUrl) }
     var adminSecret by remember { mutableStateOf(initialCfg.adminSecret) }
     var hideVpsUrl by remember { mutableStateOf(initialCfg.hideVpsUrl) }
+    var deviceName by remember { mutableStateOf(initialCfg.deviceName) }
+    val defaultDeviceName = remember { store.getDefaultDeviceName() }
     var secretVisible by remember { mutableStateOf(false) }
     var wsEnabled by remember { mutableStateOf(initialCfg.serviceEnabled) }
     var btEnabled by remember { mutableStateOf(initialCfg.btFallbackEnabled) }
@@ -518,6 +520,22 @@ private fun MainScreen(
                 autoBiometricLocked = autoBiometricLocked,
                 promptPosition = promptPosition,
                 hideVpsUrl = hideVpsUrl,
+                deviceName = deviceName,
+                defaultDeviceName = defaultDeviceName,
+                onDeviceNameChange = { deviceName = it },
+                onSaveDeviceName = {
+                    val trimmed = deviceName.trim().take(64)
+                    deviceName = trimmed
+                    store.setDeviceName(trimmed)
+                    scope.launch {
+                        snackbar.showSnackbar(
+                            context.getString(
+                                if (trimmed.isEmpty()) R.string.msg_device_name_reset
+                                else R.string.msg_device_name_saved
+                            )
+                        )
+                    }
+                },
                 onToggleInstantPopupUnlocked = { enable ->
                     if (!enable) {
                         instantPopupUnlocked = false
@@ -956,7 +974,8 @@ private fun MainScreen(
                             vpsUrl = cfg.vpsUrl,
                             adminSecret = cfg.adminSecret,
                             phoneId = cfg.phoneId,
-                            qr = qr
+                            qr = qr,
+                            deviceName = store.getEffectiveDeviceName()
                         )
                         pairingBusy = false
                         onConfirmBiometricSeal(
@@ -997,6 +1016,10 @@ private fun SettingsTabContent(
     autoBiometricLocked: Boolean,
     promptPosition: PromptPosition,
     hideVpsUrl: Boolean,
+    deviceName: String,
+    defaultDeviceName: String,
+    onDeviceNameChange: (String) -> Unit,
+    onSaveDeviceName: () -> Unit,
     onToggleInstantPopupUnlocked: (Boolean) -> Unit,
     onToggleAutoBiometricLocked: (Boolean) -> Unit,
     onSelectPromptPosition: (PromptPosition) -> Unit,
@@ -1165,6 +1188,42 @@ private fun SettingsTabContent(
                             checked = hideVpsUrl,
                             onCheckedChange = onToggleHideVpsUrl
                         )
+                    }
+                }
+            }
+        }
+
+        item {
+            OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.device_identity_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    OutlinedTextField(
+                        value = deviceName,
+                        onValueChange = { onDeviceNameChange(it.take(64)) },
+                        label = { Text(stringResource(R.string.settings_device_name_label)) },
+                        placeholder = { Text(defaultDeviceName) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        text = stringResource(R.string.settings_device_name_note),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = onSaveDeviceName,
+                        modifier = Modifier.align(Alignment.End)
+                    ) {
+                        Text(stringResource(R.string.action_save))
                     }
                 }
             }

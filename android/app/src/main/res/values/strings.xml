@@ -42,6 +42,8 @@
     <string name="msg_overlay_permission_required">Display over other apps permission is required for instant unlocked popups</string>
     <string name="msg_url_must_start_https">URL must start with https://</string>
     <string name="msg_vps_saved">VPS configuration saved</string>
+    <string name="msg_device_name_saved">Device name saved</string>
+    <string name="msg_device_name_reset">Reset to system device name</string>
     <string name="msg_unpaired">Unpaired %1$s</string>
     <string name="msg_paired">Paired %1$s (%2$s)</string>
     <string name="msg_pairing_failed">Pairing failed</string>
@@ -76,6 +78,10 @@
     <string name="settings_hide_vps_url_title">Hide VPS URL</string>
     <string name="settings_hide_vps_url_on">On — masks your VPS URL on the Home screen</string>
     <string name="settings_hide_vps_url_off">Off — displays your VPS URL in plain text</string>
+
+    <string name="device_identity_title">Device Identity</string>
+    <string name="settings_device_name_label">Device name</string>
+    <string name="settings_device_name_note">Shown on your PC when unlocking. Only saved when pairing a new PC (use `pulseunlock devices rename` for already-paired PCs).</string>
 
     <string name="vps_title">Self-Hosted VPS</string>
     <string name="vps_url_label">VPS URL</string>

@@ -1,6 +1,8 @@
 package dev.blowunlock.app.data
 
 import android.content.Context
+import android.os.Build
+import android.provider.Settings
 import dev.blowunlock.app.security.SealedBlob
 import dev.blowunlock.app.security.SecureKeyVault
 import kotlinx.serialization.Serializable
@@ -52,14 +54,16 @@ data class ServerConfig(
     val instantPopupUnlocked: Boolean,
     val autoBiometricLocked: Boolean,
     val promptPosition: PromptPosition,
-    val hideVpsUrl: Boolean
+    val hideVpsUrl: Boolean,
+    val deviceName: String
 )
 
 class DeviceStore(
     context: Context,
     private val vault: SecureKeyVault = SecureKeyVault()
 ) {
-    private val prefs = context.getSharedPreferences("blowunlock_store", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences("blowunlock_store", Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true }
 
     companion object {
@@ -77,6 +81,7 @@ class DeviceStore(
         private const val KEY_AUTO_BIOMETRIC_LOCKED = "auto_biometric_locked"
         private const val KEY_PROMPT_POSITION = "prompt_position"
         private const val KEY_HIDE_VPS_URL = "hide_vps_url"
+        private const val KEY_DEVICE_NAME = "device_name"
     }
 
     fun getOrCreatePhoneId(): String {
@@ -99,6 +104,34 @@ class DeviceStore(
 
     fun isHideVpsUrlEnabled(): Boolean = prefs.getBoolean(KEY_HIDE_VPS_URL, false)
 
+    fun getDefaultDeviceName(): String {
+        val sysName = runCatching {
+            Settings.Global.getString(appContext.contentResolver, Settings.Global.DEVICE_NAME)?.trim()
+        }.getOrNull()
+        if (!sysName.isNullOrBlank()) return sysName
+        val mfr = Build.MANUFACTURER.orEmpty().trim()
+        val model = Build.MODEL.orEmpty().trim()
+        return when {
+            model.isBlank() -> mfr.ifBlank { "Android" }
+            mfr.isBlank() -> model
+            model.startsWith(mfr, ignoreCase = true) -> model
+            else -> "$mfr $model"
+        }
+    }
+
+    fun getCustomDeviceName(): String = prefs.getString(KEY_DEVICE_NAME, "")?.trim().orEmpty()
+
+    fun getEffectiveDeviceName(): String = getCustomDeviceName().ifBlank { getDefaultDeviceName() }
+
+    fun setDeviceName(name: String) {
+        val trimmed = name.trim().take(64)
+        if (trimmed.isEmpty()) {
+            prefs.edit().remove(KEY_DEVICE_NAME).apply()
+        } else {
+            prefs.edit().putString(KEY_DEVICE_NAME, trimmed).apply()
+        }
+    }
+
     fun loadConfig(): ServerConfig {
         val url = prefs.getString(KEY_VPS_URL, "") ?: ""
         val ct = prefs.getString(KEY_ADMIN_CT, null)
@@ -119,7 +152,8 @@ class DeviceStore(
             instantPopupUnlocked = prefs.getBoolean(KEY_INSTANT_POPUP_UNLOCKED, false),
             autoBiometricLocked = prefs.getBoolean(KEY_AUTO_BIOMETRIC_LOCKED, true),
             promptPosition = getPromptPosition(),
-            hideVpsUrl = prefs.getBoolean(KEY_HIDE_VPS_URL, false)
+            hideVpsUrl = prefs.getBoolean(KEY_HIDE_VPS_URL, false),
+            deviceName = getCustomDeviceName()
         )
     }
 

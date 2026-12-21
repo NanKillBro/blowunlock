@@ -2,10 +2,12 @@ package dev.blowunlock.app.ui
 
 import android.app.NotificationManager
 import android.content.Context
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
 import androidx.biometric.BiometricManager
@@ -34,8 +36,12 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -66,11 +72,20 @@ class UnlockPromptActivity : AppCompatActivity() {
         const val EXTRA_TRANSPORT = "transport"
     }
 
+    private data class PromptUiState(
+        val pcName: String,
+        val pcOS: String,
+        val transport: String,
+        val user: String,
+        val program: String
+    )
+
     private val vault = SecureKeyVault()
     private lateinit var store: DeviceStore
     private var session: ActiveUnlockSession? = null
     private var responded = false
     private var pendingAuthCipher: Cipher? = null
+    private var uiState by mutableStateOf<PromptUiState?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -89,36 +104,82 @@ class UnlockPromptActivity : AppCompatActivity() {
 
         EventLogStore.init(applicationContext)
         store = DeviceStore(applicationContext, vault)
-        val sessionId = intent.getStringExtra(EXTRA_SESSION_ID).orEmpty()
-        val pcName = intent.getStringExtra(EXTRA_PC_NAME).orEmpty().ifBlank { "PC" }
-        val pcOS = intent.getStringExtra(EXTRA_PC_OS).orEmpty()
-        val transport = intent.getStringExtra(EXTRA_TRANSPORT).orEmpty().ifBlank { "Cloud" }
 
-        val pending = PendingUnlockRegistry.take(sessionId)
-        if (pending == null) {
-            finish()
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    rejectAndFinish("CANCEL")
+                }
+            }
+        )
+
+        if (!bindPromptIntent(intent)) {
+            closePrompt()
             return
         }
+
+        setContent {
+            BlowUnlockTheme {
+                val state = uiState
+                if (state != null) {
+                    UnlockPromptScreen(
+                        pcName = state.pcName,
+                        pcOS = state.pcOS,
+                        transport = state.transport,
+                        user = state.user,
+                        program = state.program,
+                        onApprove = { triggerBiometric() },
+                        onDeny = { rejectAndFinish("CANCEL") }
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val prev = session
+        if (prev != null) {
+            PendingUnlockRegistry.releaseDevice(prev.deviceId)
+            if (!responded) {
+                CoroutineScope(Dispatchers.IO).launch { prev.sendError("CANCEL") }
+            }
+        }
+        session = null
+        responded = false
+        pendingAuthCipher = null
+        if (!bindPromptIntent(intent)) {
+            closePrompt()
+        }
+    }
+
+    private fun bindPromptIntent(launchIntent: Intent): Boolean {
+        val sessionId = launchIntent.getStringExtra(EXTRA_SESSION_ID).orEmpty()
+        val pcName = launchIntent.getStringExtra(EXTRA_PC_NAME).orEmpty().ifBlank { "PC" }
+        val pcOS = launchIntent.getStringExtra(EXTRA_PC_OS).orEmpty()
+        val transport = launchIntent.getStringExtra(EXTRA_TRANSPORT).orEmpty().ifBlank { "Cloud" }
+
+        val pending = PendingUnlockRegistry.take(sessionId) ?: return false
         val active = pending.session
         session = active
+        uiState = PromptUiState(
+            pcName = pcName,
+            pcOS = pcOS,
+            transport = transport,
+            user = active.user,
+            program = active.program
+        )
 
         // Kick off biometric prompt immediately (awaiting the pre-warmed StrongBox cipher)
         // so SystemUI starts animating in parallel with Compose first-frame layout.
         triggerBiometric(pending.preparedCipher)
+        return true
+    }
 
-        setContent {
-            BlowUnlockTheme {
-                UnlockPromptScreen(
-                    pcName = pcName,
-                    pcOS = pcOS,
-                    transport = transport,
-                    user = active.user,
-                    program = active.program,
-                    onApprove = { triggerBiometric() },
-                    onDeny = { rejectAndFinish("CANCEL") }
-                )
-            }
-        }
+    private fun closePrompt() {
+        finishAndRemoveTask()
     }
 
     override fun onResumeFragments() {
@@ -222,7 +283,7 @@ class UnlockPromptActivity : AppCompatActivity() {
                             EventLogStore.log("UNLOCK", "Unseal/send error: ${e.message ?: e.javaClass.simpleName}")
                             active.sendError("APP_ERROR")
                         }
-                        runOnUiThread { finish() }
+                        runOnUiThread { closePrompt() }
                     }
                 }
 
@@ -256,7 +317,7 @@ class UnlockPromptActivity : AppCompatActivity() {
         }
         CoroutineScope(Dispatchers.IO).launch {
             active?.sendError(code)
-            runOnUiThread { finish() }
+            runOnUiThread { closePrompt() }
         }
     }
 }
@@ -273,7 +334,7 @@ private fun UnlockPromptScreen(
 ) {
     Surface(
         modifier = Modifier.fillMaxSize(),
-        color = MaterialTheme.colorScheme.surface
+        color = Color.Transparent
     ) {
         Box(
             modifier = Modifier

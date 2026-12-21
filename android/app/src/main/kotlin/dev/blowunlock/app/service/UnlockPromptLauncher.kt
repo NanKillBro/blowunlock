@@ -146,7 +146,9 @@ object UnlockPromptLauncher {
         ensurePromptChannel(context)
 
         val intent = Intent(context, UnlockPromptActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS or
+                Intent.FLAG_ACTIVITY_NO_USER_ACTION
             putExtra(UnlockPromptActivity.EXTRA_SESSION_ID, session.sessionId)
             putExtra(UnlockPromptActivity.EXTRA_PC_NAME, pcName)
             putExtra(UnlockPromptActivity.EXTRA_PC_OS, pc?.pcOS ?: "")

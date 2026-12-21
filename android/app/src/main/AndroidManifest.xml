@@ -42,7 +42,9 @@
             android:name=".ui.UnlockPromptActivity"
             android:exported="false"
             android:excludeFromRecents="true"
-            android:launchMode="singleTop"
+            android:taskAffinity=""
+            android:launchMode="singleInstance"
+            android:theme="@style/Theme.BlowUnlock.Prompt"
             android:showWhenLocked="true"
             android:turnScreenOn="true" />
 

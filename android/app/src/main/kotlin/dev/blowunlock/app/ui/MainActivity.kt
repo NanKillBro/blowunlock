@@ -6,8 +6,10 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -30,6 +32,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Computer
@@ -37,8 +40,8 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -60,12 +63,16 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -86,10 +93,14 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.blowunlock.app.R
 import dev.blowunlock.app.data.DeviceStore
 import dev.blowunlock.app.data.EventLogStore
 import dev.blowunlock.app.data.PairedPc
+import dev.blowunlock.app.data.PromptPosition
 import dev.blowunlock.app.network.BluetoothUnlockServer
 import dev.blowunlock.app.network.PairingDraft
 import dev.blowunlock.app.network.RelaySessionClient
@@ -106,6 +117,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var store: DeviceStore
     private val relayClient = RelaySessionClient()
     private var pendingBtPermissionCallback: ((Boolean) -> Unit)? = null
+    private var pendingOverlayPermissionCallback: ((Boolean) -> Unit)? = null
     private var pendingGoogleServicesCallback: ((String?) -> Unit)? = null
 
     private val notifPermLauncher = registerForActivityResult(
@@ -117,6 +129,14 @@ class MainActivity : AppCompatActivity() {
     ) { granted ->
         pendingBtPermissionCallback?.invoke(granted)
         pendingBtPermissionCallback = null
+    }
+
+    private val overlayPermLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val granted = Settings.canDrawOverlays(this)
+        pendingOverlayPermissionCallback?.invoke(granted)
+        pendingOverlayPermissionCallback = null
     }
 
     private val googleServicesPicker = registerForActivityResult(
@@ -155,6 +175,7 @@ class MainActivity : AppCompatActivity() {
                     onSyncService = { syncBackgroundService() },
                     onReconnectService = { sendServiceAction(RelayWakeService.ACTION_RECONNECT) },
                     onRequestBtPermission = { cb -> requestBtConnectPermission(cb) },
+                    onRequestOverlayPermission = { cb -> requestOverlayPermission(cb) },
                     onPickGoogleServicesJson = { cb ->
                         pendingGoogleServicesCallback = cb
                         googleServicesPicker.launch(arrayOf("application/json", "text/*", "*/*"))
@@ -177,6 +198,33 @@ class MainActivity : AppCompatActivity() {
             btPermLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
         } else {
             callback(true)
+        }
+    }
+
+    private fun requestOverlayPermission(callback: (Boolean) -> Unit) {
+        if (Settings.canDrawOverlays(this)) {
+            callback(true)
+            return
+        }
+        pendingOverlayPermissionCallback = callback
+        val overlayIntent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:$packageName")
+        )
+        try {
+            overlayPermLauncher.launch(overlayIntent)
+        } catch (_: Exception) {
+            try {
+                overlayPermLauncher.launch(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+            } catch (_: Exception) {
+                pendingOverlayPermissionCallback = null
+                callback(false)
+            }
         }
     }
 
@@ -265,6 +313,10 @@ class MainActivity : AppCompatActivity() {
     }
 }
 
+private const val TAB_HOME = 0
+private const val TAB_SETTINGS = 1
+private const val TAB_LOGS = 2
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MainScreen(
@@ -274,6 +326,7 @@ private fun MainScreen(
     onSyncService: () -> Unit,
     onReconnectService: () -> Unit,
     onRequestBtPermission: ((Boolean) -> Unit) -> Unit,
+    onRequestOverlayPermission: ((Boolean) -> Unit) -> Unit,
     onPickGoogleServicesJson: ((String?) -> Unit) -> Unit,
     onConfirmBiometricSeal: (PairingDraft, () -> Unit, (String) -> Unit) -> Unit
 ) {
@@ -281,7 +334,7 @@ private fun MainScreen(
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
 
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var selectedTab by rememberSaveable { mutableIntStateOf(TAB_HOME) }
     var showInfo by rememberSaveable { mutableStateOf(false) }
     var fcmSupported by remember { mutableStateOf(initialFcmSupported) }
 
@@ -296,9 +349,24 @@ private fun MainScreen(
     var wsEnabled by remember { mutableStateOf(initialCfg.serviceEnabled) }
     var btEnabled by remember { mutableStateOf(initialCfg.btFallbackEnabled) }
     var fcmEnabled by remember { mutableStateOf(initialCfg.fcmEnabled) }
+    var hasOverlayPerm by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    var instantPopupUnlocked by remember { mutableStateOf(initialCfg.instantPopupUnlocked) }
+    var autoBiometricLocked by remember { mutableStateOf(initialCfg.autoBiometricLocked) }
+    var promptPosition by remember { mutableStateOf(initialCfg.promptPosition) }
     var pairedPcs by remember { mutableStateOf(store.getPairedPcs()) }
     var showPairDialog by remember { mutableStateOf(false) }
     var pairingBusy by remember { mutableStateOf(false) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasOverlayPerm = Settings.canDrawOverlays(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val connStatus by RelayWakeService.status.collectAsState()
     val connDetail by RelayWakeService.statusDetail.collectAsState()
@@ -319,7 +387,8 @@ private fun MainScreen(
                     Text(
                         when {
                             showInfo -> stringResource(R.string.title_info)
-                            selectedTab == 1 -> stringResource(R.string.title_event_logs)
+                            selectedTab == TAB_SETTINGS -> stringResource(R.string.title_settings)
+                            selectedTab == TAB_LOGS -> stringResource(R.string.title_event_logs)
                             else -> stringResource(R.string.app_name)
                         }
                     )
@@ -335,7 +404,7 @@ private fun MainScreen(
                     }
                 },
                 actions = {
-                    if (!showInfo && selectedTab == 1) {
+                    if (!showInfo && selectedTab == TAB_LOGS) {
                         IconButton(onClick = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cm.setPrimaryClip(ClipData.newPlainText("BlowUnlock Logs", EventLogStore.dumpText()))
@@ -371,15 +440,21 @@ private fun MainScreen(
             if (!showInfo) {
                 NavigationBar {
                     NavigationBarItem(
-                        selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
+                        selected = selectedTab == TAB_HOME,
+                        onClick = { selectedTab = TAB_HOME },
                         icon = { Icon(Icons.Filled.Home, contentDescription = stringResource(R.string.tab_home)) },
                         label = { Text(stringResource(R.string.tab_home)) }
                     )
                     NavigationBarItem(
-                        selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
-                        icon = { Icon(Icons.Filled.ReceiptLong, contentDescription = stringResource(R.string.tab_logs)) },
+                        selected = selectedTab == TAB_SETTINGS,
+                        onClick = { selectedTab = TAB_SETTINGS },
+                        icon = { Icon(Icons.Filled.Settings, contentDescription = stringResource(R.string.tab_settings)) },
+                        label = { Text(stringResource(R.string.tab_settings)) }
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == TAB_LOGS,
+                        onClick = { selectedTab = TAB_LOGS },
+                        icon = { Icon(Icons.AutoMirrored.Filled.ReceiptLong, contentDescription = stringResource(R.string.tab_logs)) },
                         label = { Text(stringResource(R.string.tab_logs_count, logEntries.size)) }
                     )
                 }
@@ -387,7 +462,7 @@ private fun MainScreen(
         },
         snackbarHost = { SnackbarHost(snackbar) },
         floatingActionButton = {
-            if (!showInfo && selectedTab == 0) {
+            if (!showInfo && selectedTab == TAB_HOME) {
                 ExtendedFloatingActionButton(
                     onClick = {
                         if (vpsUrl.isBlank() || adminSecret.isBlank()) {
@@ -409,7 +484,47 @@ private fun MainScreen(
                     .padding(innerPadding),
                 onShowMessage = { msg -> scope.launch { snackbar.showSnackbar(msg) } }
             )
-        } else if (selectedTab == 1) {
+        } else if (selectedTab == TAB_SETTINGS) {
+            SettingsTabContent(
+                instantPopupUnlocked = instantPopupUnlocked,
+                hasOverlayPerm = hasOverlayPerm,
+                autoBiometricLocked = autoBiometricLocked,
+                promptPosition = promptPosition,
+                onToggleInstantPopupUnlocked = { enable ->
+                    if (!enable) {
+                        instantPopupUnlocked = false
+                        store.setInstantPopupUnlockedEnabled(false)
+                    } else {
+                        onRequestOverlayPermission { granted ->
+                            hasOverlayPerm = granted
+                            if (granted) {
+                                instantPopupUnlocked = true
+                                store.setInstantPopupUnlockedEnabled(true)
+                            } else {
+                                instantPopupUnlocked = false
+                                store.setInstantPopupUnlockedEnabled(false)
+                                scope.launch {
+                                    snackbar.showSnackbar(
+                                        context.getString(R.string.msg_overlay_permission_required)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                },
+                onToggleAutoBiometricLocked = { enable ->
+                    autoBiometricLocked = enable
+                    store.setAutoBiometricLockedEnabled(enable)
+                },
+                onSelectPromptPosition = { pos ->
+                    promptPosition = pos
+                    store.setPromptPosition(pos)
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            )
+        } else if (selectedTab == TAB_LOGS) {
             LogsTabContent(
                 entries = logEntries,
                 modifier = Modifier
@@ -799,6 +914,141 @@ private fun MainScreen(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun SettingsTabContent(
+    instantPopupUnlocked: Boolean,
+    hasOverlayPerm: Boolean,
+    autoBiometricLocked: Boolean,
+    promptPosition: PromptPosition,
+    onToggleInstantPopupUnlocked: (Boolean) -> Unit,
+    onToggleAutoBiometricLocked: (Boolean) -> Unit,
+    onSelectPromptPosition: (PromptPosition) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        item {
+            OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.prompt_settings_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.prompt_instant_unlocked_title),
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = stringResource(
+                                    if (instantPopupUnlocked && hasOverlayPerm) {
+                                        R.string.prompt_instant_unlocked_on
+                                    } else {
+                                        R.string.prompt_instant_unlocked_off
+                                    }
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = instantPopupUnlocked && hasOverlayPerm,
+                            onCheckedChange = onToggleInstantPopupUnlocked
+                        )
+                    }
+
+                    HorizontalDivider()
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.prompt_auto_bio_locked_title),
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = stringResource(
+                                    if (autoBiometricLocked) {
+                                        R.string.prompt_auto_bio_locked_on
+                                    } else {
+                                        R.string.prompt_auto_bio_locked_off
+                                    }
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = autoBiometricLocked,
+                            onCheckedChange = onToggleAutoBiometricLocked
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.prompt_position_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = stringResource(R.string.prompt_position_subtitle),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    val options = listOf(
+                        PromptPosition.TOP to stringResource(R.string.prompt_position_top),
+                        PromptPosition.CENTER to stringResource(R.string.prompt_position_center),
+                        PromptPosition.BOTTOM to stringResource(R.string.prompt_position_bottom)
+                    )
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        options.forEachIndexed { index, (pos, label) ->
+                            SegmentedButton(
+                                selected = promptPosition == pos,
+                                onClick = { onSelectPromptPosition(pos) },
+                                shape = SegmentedButtonDefaults.itemShape(
+                                    index = index,
+                                    count = options.size
+                                )
+                            ) {
+                                Text(label)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -1,5 +1,6 @@
 package dev.blowunlock.app.ui
 
+import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -53,6 +55,7 @@ import androidx.lifecycle.lifecycleScope
 import dev.blowunlock.app.R
 import dev.blowunlock.app.data.DeviceStore
 import dev.blowunlock.app.data.EventLogStore
+import dev.blowunlock.app.data.PromptPosition
 import dev.blowunlock.app.network.ActiveUnlockSession
 import dev.blowunlock.app.security.SecureKeyVault
 import dev.blowunlock.app.service.PendingUnlockRegistry
@@ -79,7 +82,8 @@ class UnlockPromptActivity : AppCompatActivity() {
         val pcOS: String,
         val transport: String,
         val user: String,
-        val program: String
+        val program: String,
+        val position: PromptPosition
     )
 
     private val vault = SecureKeyVault()
@@ -87,6 +91,7 @@ class UnlockPromptActivity : AppCompatActivity() {
     private var session: ActiveUnlockSession? = null
     private var responded = false
     private var pendingAuthCipher: Cipher? = null
+    private var prewarmedCipher: Deferred<Result<Cipher>>? = null
     private var uiState by mutableStateOf<PromptUiState?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -131,7 +136,12 @@ class UnlockPromptActivity : AppCompatActivity() {
                         transport = state.transport,
                         user = state.user,
                         program = state.program,
-                        onApprove = { triggerBiometric() },
+                        position = state.position,
+                        onApprove = {
+                            val prewarmed = prewarmedCipher
+                            prewarmedCipher = null
+                            triggerBiometric(prewarmed)
+                        },
                         onDeny = { rejectAndFinish("CANCEL") }
                     )
                 }
@@ -152,6 +162,7 @@ class UnlockPromptActivity : AppCompatActivity() {
         session = null
         responded = false
         pendingAuthCipher = null
+        prewarmedCipher = null
         if (!bindPromptIntent(intent)) {
             closePrompt()
         }
@@ -171,12 +182,20 @@ class UnlockPromptActivity : AppCompatActivity() {
             pcOS = pcOS,
             transport = transport,
             user = active.user,
-            program = active.program
+            program = active.program,
+            position = store.getPromptPosition()
         )
 
-        // Kick off biometric prompt immediately (awaiting the pre-warmed StrongBox cipher)
-        // so SystemUI starts animating in parallel with Compose first-frame layout.
-        triggerBiometric(pending.preparedCipher)
+        prewarmedCipher = pending.preparedCipher
+
+        // On lockscreen, respect the user's auto-biometric preference; when unlocked
+        // (notification tap or instant unlocked popup), always start biometric immediately.
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        if (!km.isKeyguardLocked || store.isAutoBiometricLockedEnabled()) {
+            val prewarmed = prewarmedCipher
+            prewarmedCipher = null
+            triggerBiometric(prewarmed)
+        }
         return true
     }
 
@@ -335,9 +354,18 @@ private fun UnlockPromptScreen(
     transport: String,
     user: String,
     program: String,
+    position: PromptPosition,
     onApprove: () -> Unit,
     onDeny: () -> Unit
 ) {
+    val alignment = when (position) {
+        PromptPosition.TOP -> Alignment.TopCenter
+        PromptPosition.CENTER -> Alignment.Center
+        PromptPosition.BOTTOM -> Alignment.BottomCenter
+    }
+    val topPadding = if (position == PromptPosition.TOP) 88.dp else 20.dp
+    val bottomPadding = if (position == PromptPosition.BOTTOM) 24.dp else 20.dp
+
     Surface(
         modifier = Modifier.fillMaxSize(),
         color = Color.Transparent
@@ -346,8 +374,9 @@ private fun UnlockPromptScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
-                .padding(start = 20.dp, end = 20.dp, top = 88.dp, bottom = 20.dp),
-            contentAlignment = Alignment.TopCenter
+                .navigationBarsPadding()
+                .padding(start = 20.dp, end = 20.dp, top = topPadding, bottom = bottomPadding),
+            contentAlignment = alignment
         ) {
             ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                 Column(

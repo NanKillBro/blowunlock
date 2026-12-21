@@ -4,8 +4,10 @@
 
     <!-- Navigation & Top Bar -->
     <string name="tab_home">Trang chủ</string>
+    <string name="tab_settings">Cài đặt</string>
     <string name="tab_logs">Nhật ký</string>
     <string name="tab_logs_count">Nhật ký (%1$d)</string>
+    <string name="title_settings">Cài đặt</string>
     <string name="title_event_logs">Nhật ký sự kiện</string>
     <string name="title_info">Thông tin</string>
     <string name="action_info">Thông tin</string>
@@ -34,6 +36,7 @@
     <string name="msg_firebase_imported">Đã nhập cấu hình Firebase (%1$s)</string>
     <string name="msg_invalid_google_services">Tệp google-services.json không hợp lệ</string>
     <string name="msg_bt_permission_required">Cần quyền Thiết bị ở gần để dùng Bluetooth dự phòng</string>
+    <string name="msg_overlay_permission_required">Cần quyền Hiển thị trên ứng dụng khác để bật cửa sổ xác thực tức thì khi mở khóa</string>
     <string name="msg_url_must_start_https">URL phải bắt đầu bằng https://</string>
     <string name="msg_vps_saved">Đã lưu cấu hình VPS</string>
     <string name="msg_unpaired">Đã hủy ghép đôi %1$s</string>
@@ -52,6 +55,19 @@
 
     <string name="bt_title">Bluetooth dự phòng (Ngoại tuyến)</string>
     <string name="bt_subtitle_off">Đang tắt — tự nghe Secure RFCOMM khi bật Bluetooth</string>
+
+    <string name="prompt_settings_title">Hành vi cửa sổ mở khóa</string>
+    <string name="prompt_instant_unlocked_title">Hiện tức thì khi đang mở khóa</string>
+    <string name="prompt_instant_unlocked_on">Đang bật — mở ngay lớp phủ sinh trắc học trong suốt</string>
+    <string name="prompt_instant_unlocked_off">Đang tắt — nhấn thông báo để xác thực (cần quyền Hiển thị trên ứng dụng khác)</string>
+    <string name="prompt_auto_bio_locked_title">Tự hỏi sinh trắc học trên màn hình khóa</string>
+    <string name="prompt_auto_bio_locked_on">Đang bật — tự động mở hộp thoại vân tay trên màn hình khóa</string>
+    <string name="prompt_auto_bio_locked_off">Đang tắt — chỉ hiện thẻ yêu cầu và đợi bạn nhấn Xác thực</string>
+    <string name="prompt_position_title">Vị trí thẻ mở khóa</string>
+    <string name="prompt_position_subtitle">Chọn vị trí hiển thị thẻ xác thực. Dưới cùng gần ngón cái và cảm biến vân tay nhất.</string>
+    <string name="prompt_position_top">Trên</string>
+    <string name="prompt_position_center">Giữa</string>
+    <string name="prompt_position_bottom">Dưới</string>
 
     <string name="vps_title">VPS tự lưu trữ</string>
     <string name="vps_url_label">URL VPS</string>

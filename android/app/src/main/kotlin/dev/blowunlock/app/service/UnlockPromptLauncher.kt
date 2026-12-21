@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.PowerManager
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import dev.blowunlock.app.data.DeviceStore
 import dev.blowunlock.app.data.EventLogStore
@@ -180,10 +181,13 @@ object UnlockPromptLauncher {
         nm.notify(NOTIF_PROMPT_ID, notif)
 
         // When locked or screen-off, fullScreenIntent launches UnlockPromptActivity directly;
-        // calling startActivity() too causes a duplicate launch / BAL denial on Android 15+.
+        // when unlocked, only auto-launch the overlay if the user enabled instant unlocked popups
+        // and granted Display over other apps (Android 15 BAL exemption).
         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
         val km = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-        if (pm.isInteractive && !km.isKeyguardLocked) {
+        if (pm.isInteractive && !km.isKeyguardLocked &&
+            store.isInstantPopupUnlockedEnabled() && Settings.canDrawOverlays(context)
+        ) {
             try {
                 context.startActivity(intent)
             } catch (_: Exception) {

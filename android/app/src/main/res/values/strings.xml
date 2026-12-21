@@ -4,8 +4,10 @@
 
     <!-- Navigation & Top Bar -->
     <string name="tab_home">Home</string>
+    <string name="tab_settings">Settings</string>
     <string name="tab_logs">Logs</string>
     <string name="tab_logs_count">Logs (%1$d)</string>
+    <string name="title_settings">Settings</string>
     <string name="title_event_logs">Event Logs</string>
     <string name="title_info">Information</string>
     <string name="action_info">Information</string>
@@ -34,6 +36,7 @@
     <string name="msg_firebase_imported">Imported Firebase config (%1$s)</string>
     <string name="msg_invalid_google_services">Invalid google-services.json</string>
     <string name="msg_bt_permission_required">Nearby devices permission is required for Bluetooth fallback</string>
+    <string name="msg_overlay_permission_required">Display over other apps permission is required for instant unlocked popups</string>
     <string name="msg_url_must_start_https">URL must start with https://</string>
     <string name="msg_vps_saved">VPS configuration saved</string>
     <string name="msg_unpaired">Unpaired %1$s</string>
@@ -52,6 +55,19 @@
 
     <string name="bt_title">Bluetooth Fallback (Offline)</string>
     <string name="bt_subtitle_off">Off — passive Secure RFCOMM when BT is on</string>
+
+    <string name="prompt_settings_title">Unlock Prompt Behavior</string>
+    <string name="prompt_instant_unlocked_title">Instant popup when unlocked</string>
+    <string name="prompt_instant_unlocked_on">On — opens translucent biometric overlay immediately</string>
+    <string name="prompt_instant_unlocked_off">Off — tap the notification to verify (needs Display over other apps)</string>
+    <string name="prompt_auto_bio_locked_title">Auto-prompt biometric when locked</string>
+    <string name="prompt_auto_bio_locked_on">On — launches fingerprint sheet automatically on lockscreen</string>
+    <string name="prompt_auto_bio_locked_off">Off — shows unlock card on lockscreen and waits for Verify</string>
+    <string name="prompt_position_title">Prompt card position</string>
+    <string name="prompt_position_subtitle">Choose where the unlock card appears. Bottom sits closest to your thumb and fingerprint sensor.</string>
+    <string name="prompt_position_top">Top</string>
+    <string name="prompt_position_center">Center</string>
+    <string name="prompt_position_bottom">Bottom</string>
 
     <string name="vps_title">Self-Hosted VPS</string>
     <string name="vps_url_label">VPS URL</string>

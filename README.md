@@ -1,4 +1,5 @@
-# BlowUnlock
+# BlowUnlock *(Blow up your authentication)*
+idk why i came up with this name lol. 
 
 Open-source, self-hosted Android companion app, Go VPS relay, and `MeisApps/pcbu-desktop` (PulseUnlock) patches for unlocking your Linux (and Windows-compatible) PC with your phone's hardware biometrics—without paid Cloud subscriptions or closed-source mobile apps.
 

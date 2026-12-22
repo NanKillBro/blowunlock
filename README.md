@@ -132,3 +132,15 @@ All builds and tests run in Docker—no host Go or Android SDK installation need
 ./scripts/docker-dev.sh android-apk-generic  # Build clean shareable APK without local google-services.json
 ./scripts/build-pcbu-cli.sh                  # Build patched PulseUnlock-CLI-x64.tar.gz
 ```
+
+---
+
+## Clean-Room Note
+
+The BlowUnlock Android app (`android/`) and Go relay (`relay/`) are written from scratch based solely on the open-source [`MeisApps/pcbu-desktop`](https://github.com/MeisApps/pcbu-desktop) desktop application and protocol. The original closed-source PulseUnlock Android app (which offers paid plans) was **not** decompiled or reverse-engineered.
+
+## License
+
+This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [LICENSE](LICENSE) for the full text.
+
+The patches under `desktop-patch/` modify [`MeisApps/pcbu-desktop`](https://github.com/MeisApps/pcbu-desktop) (also GPL-3.0). If distributing prebuilt patched desktop binaries (such as `PulseUnlock-CLI-x64.tar.gz`), preserve upstream copyright/license notices and provide the corresponding source (upstream commit, patches, and build script).

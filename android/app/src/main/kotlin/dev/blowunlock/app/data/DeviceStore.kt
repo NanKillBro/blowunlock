@@ -48,6 +48,7 @@ data class ServerConfig(
     val adminSecret: String,
     val phoneId: String,
     val serviceEnabled: Boolean,
+    val wsWifiOnly: Boolean,
     val btFallbackEnabled: Boolean,
     val fcmEnabled: Boolean,
     val fcmToken: String,
@@ -72,6 +73,7 @@ class DeviceStore(
         private const val KEY_ADMIN_IV = "admin_iv"
         private const val KEY_PHONE_ID = "phone_id"
         private const val KEY_SERVICE_ENABLED = "service_enabled"
+        private const val KEY_WS_WIFI_ONLY = "ws_wifi_only"
         private const val KEY_BT_FALLBACK_ENABLED = "bt_fallback_enabled"
         private const val KEY_FCM_ENABLED = "fcm_enabled"
         private const val KEY_FCM_TOKEN = "fcm_token"
@@ -82,6 +84,10 @@ class DeviceStore(
         private const val KEY_PROMPT_POSITION = "prompt_position"
         private const val KEY_HIDE_VPS_URL = "hide_vps_url"
         private const val KEY_DEVICE_NAME = "device_name"
+
+        private val cacheLock = Any()
+        @Volatile
+        private var cachedPairedPcs: List<PairedPc>? = null
     }
 
     fun getOrCreatePhoneId(): String {
@@ -94,6 +100,8 @@ class DeviceStore(
     fun getVpsUrl(): String = prefs.getString(KEY_VPS_URL, "") ?: ""
 
     fun isServiceEnabled(): Boolean = prefs.getBoolean(KEY_SERVICE_ENABLED, false)
+
+    fun isWsWifiOnlyEnabled(): Boolean = prefs.getBoolean(KEY_WS_WIFI_ONLY, false)
 
     fun isInstantPopupUnlockedEnabled(): Boolean = prefs.getBoolean(KEY_INSTANT_POPUP_UNLOCKED, false)
 
@@ -146,6 +154,7 @@ class DeviceStore(
             adminSecret = secret,
             phoneId = getOrCreatePhoneId(),
             serviceEnabled = prefs.getBoolean(KEY_SERVICE_ENABLED, false),
+            wsWifiOnly = prefs.getBoolean(KEY_WS_WIFI_ONLY, false),
             btFallbackEnabled = prefs.getBoolean(KEY_BT_FALLBACK_ENABLED, false),
             fcmEnabled = prefs.getBoolean(KEY_FCM_ENABLED, false),
             fcmToken = prefs.getString(KEY_FCM_TOKEN, "") ?: "",
@@ -172,6 +181,10 @@ class DeviceStore(
 
     fun setServiceEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_SERVICE_ENABLED, enabled).apply()
+    }
+
+    fun setWsWifiOnlyEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_WS_WIFI_ONLY, enabled).apply()
     }
 
     fun setBtFallbackEnabled(enabled: Boolean) {
@@ -220,11 +233,21 @@ class DeviceStore(
     }
 
     fun getPairedPcs(): List<PairedPc> {
-        val raw = prefs.getString(KEY_DEVICES, null) ?: return emptyList()
-        return try {
-            json.decodeFromString<List<PairedPc>>(raw)
-        } catch (_: Exception) {
-            emptyList()
+        cachedPairedPcs?.let { return it }
+        synchronized(cacheLock) {
+            cachedPairedPcs?.let { return it }
+            val raw = prefs.getString(KEY_DEVICES, null)
+            val parsed = if (raw == null) {
+                emptyList()
+            } else {
+                try {
+                    json.decodeFromString<List<PairedPc>>(raw)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            }
+            cachedPairedPcs = parsed
+            return parsed
         }
     }
 
@@ -244,29 +267,37 @@ class DeviceStore(
         sealedPwKey: SealedBlob
     ) {
         val sealedEncKey = vault.encryptTransport(encryptionKey)
-        val current = getPairedPcs().filterNot { it.deviceId == deviceId }.toMutableList()
-        current.add(
-            PairedPc(
-                deviceId = deviceId,
-                pcName = pcName,
-                pcOS = pcOS,
-                userName = userName,
-                cloudToken = cloudToken,
-                encKeyCt = sealedEncKey.ciphertextB64,
-                encKeyIv = sealedEncKey.ivB64,
-                pwKeyCt = sealedPwKey.ciphertextB64,
-                pwKeyIv = sealedPwKey.ivB64,
-                pairedAtMs = System.currentTimeMillis()
+        synchronized(cacheLock) {
+            val current = getPairedPcs().filterNot { it.deviceId == deviceId }.toMutableList()
+            current.add(
+                PairedPc(
+                    deviceId = deviceId,
+                    pcName = pcName,
+                    pcOS = pcOS,
+                    userName = userName,
+                    cloudToken = cloudToken,
+                    encKeyCt = sealedEncKey.ciphertextB64,
+                    encKeyIv = sealedEncKey.ivB64,
+                    pwKeyCt = sealedPwKey.ciphertextB64,
+                    pwKeyIv = sealedPwKey.ivB64,
+                    pairedAtMs = System.currentTimeMillis()
+                )
             )
-        )
-        prefs.edit().putString(KEY_DEVICES, json.encodeToString(current)).apply()
+            val immutable = current.toList()
+            cachedPairedPcs = immutable
+            prefs.edit().putString(KEY_DEVICES, json.encodeToString(immutable)).apply()
+        }
     }
 
     fun removePairedPc(deviceId: String): PairedPc? {
-        val list = getPairedPcs()
-        val target = list.firstOrNull { it.deviceId == deviceId }
-        val updated = list.filterNot { it.deviceId == deviceId }
-        prefs.edit().putString(KEY_DEVICES, json.encodeToString(updated)).apply()
+        val target: PairedPc?
+        synchronized(cacheLock) {
+            val list = getPairedPcs()
+            target = list.firstOrNull { it.deviceId == deviceId }
+            val updated = list.filterNot { it.deviceId == deviceId }
+            cachedPairedPcs = updated
+            prefs.edit().putString(KEY_DEVICES, json.encodeToString(updated)).apply()
+        }
         vault.deleteBiometricKey(deviceId)
         return target
     }

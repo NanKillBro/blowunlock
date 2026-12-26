@@ -22,6 +22,8 @@
     <string name="action_verify">Xác thực</string>
     <string name="action_reregister_fcm">Đăng ký lại FCM</string>
     <string name="action_retry_bt">Thử lại Bluetooth</string>
+    <string name="action_ping_relay">Đo ping relay</string>
+    <string name="action_open_settings">Mở Cài đặt</string>
     <string name="action_toggle_vps_url">Hiện/ẩn URL VPS</string>
     <string name="action_toggle_secret">Hiện/ẩn mã bí mật</string>
     <string name="action_unpair_pc">Hủy ghép đôi PC</string>
@@ -48,17 +50,42 @@
     <string name="msg_paired">Đã ghép đôi %1$s (%2$s)</string>
     <string name="msg_pairing_failed">Ghép đôi thất bại</string>
 
-    <!-- Home Cards -->
+    <!-- Home Dashboard -->
+    <string name="home_status_ready">Sẵn sàng</string>
+    <string name="home_status_connecting">Đang kết nối…</string>
+    <string name="home_status_unconfigured">Cần cấu hình</string>
+    <string name="home_status_idle">Đang nghỉ</string>
+    <string name="home_subtitle_ws_direct">Đang kết nối WebSocket trực tiếp 0-RTT</string>
+    <string name="home_subtitle_ws">Đang kết nối WebSocket liên tục</string>
+    <string name="home_subtitle_fcm">Đang chờ đánh thức qua FCM</string>
+    <string name="home_subtitle_bt">Bluetooth dự phòng ngoại tuyến sẵn sàng</string>
+    <string name="home_subtitle_setup">Cấu hình máy chủ VPS trong mục Cài đặt</string>
+    <string name="home_subtitle_idle">Bật một kênh đánh thức trong mục Cài đặt</string>
+    <string name="home_label_relay">Máy chủ Relay</string>
+    <string name="home_label_ping">Độ trễ (Ping)</string>
+    <string name="home_label_last_unlock">Lần mở gần nhất</string>
+    <string name="home_relay_not_set">Chưa cấu hình</string>
+    <string name="home_relay_hidden">Đang ẩn</string>
+    <string name="home_ping_measuring">Đang đo…</string>
+    <string name="home_channels_title">Kênh đang hoạt động</string>
+    <string name="settings_transports_title">Đánh thức &amp; Kết nối</string>
+
+    <!-- Transport Cards -->
     <string name="fcm_title">Đánh thức bằng FCM (Tiết kiệm pin)</string>
+    <string name="fcm_title_short">Đánh thức bằng FCM</string>
     <string name="fcm_subtitle_missing">Nhập tệp google-services.json bên dưới để bật</string>
     <string name="fcm_subtitle_off">Đang tắt — bật để đánh thức máy mà không cần giữ kết nối 4G</string>
     <string name="fcm_import_json">Nhập google-services.json</string>
     <string name="fcm_replace_json">Thay thế google-services.json</string>
 
     <string name="ws_title">WebSocket liên tục</string>
+    <string name="ws_wifi_only_title">Chỉ dùng trên Wi-Fi</string>
+    <string name="ws_wifi_only_on">Mở khóa siêu nhanh trên Wi-Fi; tự dùng FCM khi qua 4G</string>
+    <string name="ws_wifi_only_off">Giữ kết nối trên cả Wi-Fi và dữ liệu di động</string>
     <string name="status_off">Đang tắt</string>
 
     <string name="bt_title">Bluetooth dự phòng (Ngoại tuyến)</string>
+    <string name="bt_title_short">Bluetooth dự phòng</string>
     <string name="bt_subtitle_off">Đang tắt — tự nghe Secure RFCOMM khi bật Bluetooth</string>
 
     <string name="prompt_settings_title">Hành vi cửa sổ mở khóa</string>
@@ -76,7 +103,7 @@
 
     <string name="privacy_settings_title">Quyền riêng tư</string>
     <string name="settings_hide_vps_url_title">Ẩn URL VPS</string>
-    <string name="settings_hide_vps_url_on">Đang bật — che URL VPS trên màn hình chính</string>
+    <string name="settings_hide_vps_url_on">Đang bật — che URL VPS và ẩn tên máy chủ trên Trang chủ</string>
     <string name="settings_hide_vps_url_off">Đang tắt — hiển thị rõ URL VPS</string>
 
     <string name="device_identity_title">Định danh thiết bị</string>

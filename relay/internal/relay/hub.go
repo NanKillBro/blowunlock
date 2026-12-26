@@ -12,14 +12,15 @@ import (
 )
 
 const (
-	RelayProtocolVersion   = "1.0.0"
-	CloseCodeBadVersion    = 4001
-	CloseCodeTimeout       = 4002
-	CloseCodePeerUnavail   = 4003
-	MaxFrameBytes          = 128 * 1024
-	MaxPendingFrames       = 16
-	MaxPendingBytes        = 128 * 1024
-	JoinReadTimeout        = 10 * time.Second
+	RelayProtocolVersion = "1.0.0"
+	CloseCodeBadVersion  = 4001
+	CloseCodeTimeout     = 4002
+	CloseCodePeerUnavail = 4003
+	MaxFrameBytes        = 128 * 1024
+	MaxPendingFrames     = 16
+	MaxPendingBytes      = 128 * 1024
+	JoinReadTimeout      = 10 * time.Second
+	TombstoneTTL         = 15 * time.Second
 )
 
 type joinMessage struct {
@@ -27,6 +28,11 @@ type joinMessage struct {
 	Token   string `json:"token"`
 	Role    string `json:"role"`
 	Version string `json:"version"`
+}
+
+type relayPeer interface {
+	writeBinary(data []byte) error
+	closeWithCode(code int, reason string)
 }
 
 type peerConn struct {
@@ -53,6 +59,12 @@ func (p *peerConn) closeWithCode(code int, reason string) {
 	_ = p.conn.Close()
 }
 
+type sessionTombstone struct {
+	code      int
+	reason    string
+	expiresAt time.Time
+}
+
 type Session struct {
 	ID             string
 	PCJoinToken    string
@@ -62,8 +74,8 @@ type Session struct {
 	mu           sync.Mutex
 	pcJoined     bool
 	phoneJoined  bool
-	pc           *peerConn
-	phone        *peerConn
+	pc           relayPeer
+	phone        relayPeer
 	pendingForPC [][]byte
 	pendingForPh [][]byte
 	pendingBytes int
@@ -73,13 +85,15 @@ type Session struct {
 }
 
 type SessionHub struct {
-	mu       sync.Mutex
-	sessions map[string]*Session
+	mu         sync.Mutex
+	sessions   map[string]*Session
+	tombstones map[string]sessionTombstone
 }
 
 func NewSessionHub() *SessionHub {
 	return &SessionHub{
-		sessions: make(map[string]*Session),
+		sessions:   make(map[string]*Session),
+		tombstones: make(map[string]sessionTombstone),
 	}
 }
 
@@ -101,14 +115,20 @@ func (h *SessionHub) CreateWithPhoneJoinTimeout(ttl, phoneJoinTimeout time.Durat
 		return nil, err
 	}
 
+	now := time.Now()
 	s := &Session{
 		ID:             sid,
 		PCJoinToken:    pcTok,
 		PhoneJoinToken: phoneTok,
-		ExpiresAt:      time.Now().Add(ttl),
+		ExpiresAt:      now.Add(ttl),
 	}
 
 	h.mu.Lock()
+	for k, tb := range h.tombstones {
+		if now.After(tb.expiresAt) {
+			delete(h.tombstones, k)
+		}
+	}
 	h.sessions[sid] = s
 	h.mu.Unlock()
 
@@ -132,10 +152,18 @@ func (h *SessionHub) CreateWithPhoneJoinTimeout(ttl, phoneJoinTimeout time.Durat
 }
 
 func (h *SessionHub) expire(sid string, code int, reason string) {
+	now := time.Now()
 	h.mu.Lock()
 	s, ok := h.sessions[sid]
 	if ok {
 		delete(h.sessions, sid)
+		if code == CloseCodePeerUnavail {
+			h.tombstones[sid] = sessionTombstone{
+				code:      code,
+				reason:    reason,
+				expiresAt: now.Add(TombstoneTTL),
+			}
+		}
 	}
 	h.mu.Unlock()
 	if !ok {
@@ -167,20 +195,28 @@ func (h *SessionHub) expire(sid string, code int, reason string) {
 }
 
 func (h *SessionHub) HandleConn(conn *websocket.Conn) {
-	conn.SetReadLimit(MaxFrameBytes)
-	_ = conn.SetReadDeadline(time.Now().Add(JoinReadTimeout))
+	h.HandleConnWithJoin(conn, nil)
+}
 
-	msgType, raw, err := conn.ReadMessage()
-	if err != nil || msgType != websocket.TextMessage {
-		_ = conn.Close()
-		return
-	}
-	_ = conn.SetReadDeadline(time.Time{})
+func (h *SessionHub) HandleConnWithJoin(conn *websocket.Conn, preJoin *joinMessage) {
+	conn.SetReadLimit(MaxFrameBytes)
 
 	var join joinMessage
-	if err := json.Unmarshal(raw, &join); err != nil {
-		_ = conn.Close()
-		return
+	if preJoin != nil {
+		join = *preJoin
+	} else {
+		_ = conn.SetReadDeadline(time.Now().Add(JoinReadTimeout))
+		msgType, raw, err := conn.ReadMessage()
+		if err != nil || msgType != websocket.TextMessage {
+			_ = conn.Close()
+			return
+		}
+		_ = conn.SetReadDeadline(time.Time{})
+
+		if err := json.Unmarshal(raw, &join); err != nil {
+			_ = conn.Close()
+			return
+		}
 	}
 
 	p := &peerConn{conn: conn}
@@ -193,10 +229,24 @@ func (h *SessionHub) HandleConn(conn *websocket.Conn) {
 		return
 	}
 
+	now := time.Now()
 	h.mu.Lock()
 	s, ok := h.sessions[join.SID]
+	var tb sessionTombstone
+	var hasTombstone bool
+	if !ok {
+		tb, hasTombstone = h.tombstones[join.SID]
+		if hasTombstone && now.After(tb.expiresAt) {
+			delete(h.tombstones, join.SID)
+			hasTombstone = false
+		}
+	}
 	h.mu.Unlock()
 	if !ok {
+		if hasTombstone {
+			p.closeWithCode(tb.code, tb.reason)
+			return
+		}
 		p.closeWithCode(CloseCodeTimeout, "unknown session")
 		return
 	}
@@ -245,6 +295,63 @@ func (h *SessionHub) HandleConn(conn *websocket.Conn) {
 	h.pump(s, p, join.Role)
 }
 
+func (h *SessionHub) AttachDirectPhone(sid, token string, peer relayPeer) (*Session, error) {
+	h.mu.Lock()
+	s, ok := h.sessions[sid]
+	h.mu.Unlock()
+	if !ok {
+		return nil, errors.New("unknown session")
+	}
+
+	var toFlush [][]byte
+	s.mu.Lock()
+	if s.closed || time.Now().After(s.ExpiresAt) {
+		s.mu.Unlock()
+		return nil, errors.New("session expired")
+	}
+	if s.phoneJoined || subtle.ConstantTimeCompare([]byte(token), []byte(s.PhoneJoinToken)) != 1 {
+		s.mu.Unlock()
+		return nil, errors.New("unauthorized or already joined")
+	}
+	s.phoneJoined = true
+	s.phone = peer
+	if s.joinTimer != nil {
+		s.joinTimer.Stop()
+	}
+	toFlush = s.pendingForPh
+	s.pendingForPh = nil
+	s.mu.Unlock()
+
+	for _, frame := range toFlush {
+		if err := peer.writeBinary(frame); err != nil {
+			h.closePeerGone(s, "phone")
+			return nil, err
+		}
+	}
+	return s, nil
+}
+
+func (h *SessionHub) ForwardFromDirectPhone(s *Session, data []byte) error {
+	if len(data) == 0 || len(data) > MaxFrameBytes {
+		return errors.New("invalid frame size")
+	}
+	peer, err := s.enqueueOrGetPeer("phone", data)
+	if err != nil {
+		return err
+	}
+	if peer != nil {
+		if err := peer.writeBinary(data); err != nil {
+			h.closePeerGone(s, "phone")
+			return err
+		}
+	}
+	return nil
+}
+
+func (h *SessionHub) CloseFromDirectPhone(s *Session) {
+	h.closePeerGone(s, "phone")
+}
+
 func (h *SessionHub) pump(s *Session, self *peerConn, role string) {
 	defer h.closePeerGone(s, role)
 
@@ -270,7 +377,7 @@ func (h *SessionHub) pump(s *Session, self *peerConn, role string) {
 	}
 }
 
-func (s *Session) enqueueOrGetPeer(fromRole string, data []byte) (*peerConn, error) {
+func (s *Session) enqueueOrGetPeer(fromRole string, data []byte) (relayPeer, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -312,7 +419,10 @@ func (h *SessionHub) closePeerGone(s *Session, goneRole string) {
 	if s.timer != nil {
 		s.timer.Stop()
 	}
-	var other *peerConn
+	if s.joinTimer != nil {
+		s.joinTimer.Stop()
+	}
+	var other relayPeer
 	if goneRole == "pc" {
 		other = s.phone
 	} else {

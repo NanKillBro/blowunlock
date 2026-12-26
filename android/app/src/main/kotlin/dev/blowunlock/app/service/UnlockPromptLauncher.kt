@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import dev.blowunlock.app.data.DeviceStore
@@ -20,8 +21,22 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
+
+data class PrewarmedUnlock(
+    val deviceId: String,
+    val cipher: Deferred<Result<Cipher>>,
+    val encryptionKey: Deferred<String?>
+) {
+    fun cancelUnused() {
+        cipher.cancel()
+        encryptionKey.cancel()
+    }
+}
 
 data class PendingUnlockPrompt(
     val session: ActiveUnlockSession,
@@ -31,9 +46,17 @@ data class PendingUnlockPrompt(
 object PendingUnlockRegistry {
     private val prompts = ConcurrentHashMap<String, PendingUnlockPrompt>()
     private val activeDevices = ConcurrentHashMap<String, Long>()
+    private val seenSessions = ConcurrentHashMap<String, Long>()
 
-    fun tryClaimDevice(deviceId: String): Boolean {
+    fun tryClaim(sessionId: String, deviceId: String): Boolean {
         val now = System.currentTimeMillis()
+        // Prune stale session markers opportunistically.
+        seenSessions.entries.removeIf { now - it.value > 120_000L }
+
+        if (seenSessions.putIfAbsent(sessionId, now) != null) {
+            return false
+        }
+
         var claimed = false
         activeDevices.compute(deviceId) { _, prev ->
             if (prev == null || now - prev > 120_000L) {
@@ -42,6 +65,9 @@ object PendingUnlockRegistry {
             } else {
                 prev
             }
+        }
+        if (!claimed) {
+            seenSessions.remove(sessionId)
         }
         return claimed
     }
@@ -63,9 +89,41 @@ object UnlockPromptLauncher {
     const val CHANNEL_PROMPT = "blowunlock_prompt"
     const val NOTIF_PROMPT_ID = 102
 
+    private val _lastUnlockPerf = MutableStateFlow<String?>(null)
+    val lastUnlockPerf: StateFlow<String?> = _lastUnlockPerf.asStateFlow()
+
+    fun recordUnlockPerf(summary: String) {
+        _lastUnlockPerf.value = summary
+    }
+
     private val prepScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val handoffLock = Any()
     private var handoffWakeLock: PowerManager.WakeLock? = null
+
+    /**
+     * When only a single PC is paired, pre-initialize StrongBox Cipher and decrypt encryptionKey
+     * immediately on wake arrival so hardware KeyStore latency overlaps network round-trips.
+     * Skipped when >1 PC is paired to avoid consuming limited StrongBox operation slots speculatively.
+     */
+    fun prewarmSinglePc(store: DeviceStore): PrewarmedUnlock? {
+        val pcs = store.getPairedPcs()
+        if (pcs.size != 1) return null
+        val pc = pcs[0]
+        val vault = SecureKeyVault()
+        val encKeyDeferred = prepScope.async {
+            runCatching { store.decryptEncryptionKey(pc) }.getOrNull()
+        }
+        val cipherDeferred = prepScope.async {
+            runCatching {
+                vault.createBiometricUnsealCipher(pc.deviceId, pc.pwKeyIv)
+            }
+        }
+        return PrewarmedUnlock(
+            deviceId = pc.deviceId,
+            cipher = cipherDeferred,
+            encryptionKey = encKeyDeferred
+        )
+    }
 
     inline fun <T> withPartialWakeLock(
         context: Context,
@@ -121,11 +179,18 @@ object UnlockPromptLauncher {
         )
     }
 
-    fun present(context: Context, store: DeviceStore, session: ActiveUnlockSession) {
+    fun present(
+        context: Context,
+        store: DeviceStore,
+        session: ActiveUnlockSession,
+        prewarmed: PrewarmedUnlock? = null,
+        wakeStartElapsedMs: Long = 0L
+    ) {
         EventLogStore.init(context)
         val pc = store.findByDeviceId(session.deviceId)
         val pcName = pc?.pcName ?: "PC"
-        if (!PendingUnlockRegistry.tryClaimDevice(session.deviceId)) {
+        if (!PendingUnlockRegistry.tryClaim(session.sessionId, session.deviceId)) {
+            prewarmed?.cancelUnused()
             EventLogStore.log("UNLOCK", "Deduplicated concurrent ${session.transportName} request for $pcName")
             try {
                 session.close()
@@ -134,11 +199,17 @@ object UnlockPromptLauncher {
             return
         }
 
-        // Pre-initialize the StrongBox/KeyStore Cipher in parallel with screen wake and Activity launch.
-        val preparedCipher = pc?.let { matchedPc ->
-            prepScope.async {
-                runCatching {
-                    SecureKeyVault().createBiometricUnsealCipher(matchedPc.deviceId, matchedPc.pwKeyIv)
+        // Reuse the StrongBox Cipher pre-warmed at wake arrival if it matches this PC;
+        // otherwise cancel any mismatched speculative handle and initialize in parallel with Activity launch.
+        val preparedCipher = if (prewarmed != null && prewarmed.deviceId == session.deviceId) {
+            prewarmed.cipher
+        } else {
+            prewarmed?.cancelUnused()
+            pc?.let { matchedPc ->
+                prepScope.async {
+                    runCatching {
+                        SecureKeyVault().createBiometricUnsealCipher(matchedPc.deviceId, matchedPc.pwKeyIv)
+                    }
                 }
             }
         }
@@ -154,6 +225,9 @@ object UnlockPromptLauncher {
             putExtra(UnlockPromptActivity.EXTRA_PC_NAME, pcName)
             putExtra(UnlockPromptActivity.EXTRA_PC_OS, pc?.pcOS ?: "")
             putExtra(UnlockPromptActivity.EXTRA_TRANSPORT, session.transportName)
+            if (wakeStartElapsedMs > 0L) {
+                putExtra(UnlockPromptActivity.EXTRA_WAKE_START_ELAPSED_MS, wakeStartElapsedMs)
+            }
         }
 
         val pending = PendingIntent.getActivity(
@@ -194,6 +268,18 @@ object UnlockPromptLauncher {
             }
         }
 
-        EventLogStore.log("UNLOCK", "Prompting for $pcName (${session.user} / ${session.program}) via ${session.transportName}")
+        val timing = buildString {
+            if (wakeStartElapsedMs > 0L) {
+                val totalMs = SystemClock.elapsedRealtime() - wakeStartElapsedMs
+                append(" [wake->prompt=${totalMs}ms")
+                if (session.netElapsedMs >= 0L) append(", net=${session.netElapsedMs}ms")
+                if (session.decryptElapsedMs >= 0L) append(", dec=${session.decryptElapsedMs}ms")
+                append("]")
+            }
+        }
+        EventLogStore.log(
+            "UNLOCK",
+            "Prompting for $pcName (${session.user} / ${session.program}) via ${session.transportName}$timing"
+        )
     }
 }

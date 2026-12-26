@@ -41,6 +41,9 @@ func main() {
 		PhoneJoinTimeout: time.Duration(phoneJoinSec) * time.Second,
 	}, tokens)
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+
 	if fcmCreds := os.Getenv("BLOWUNLOCK_FCM_CREDENTIALS"); fcmCreds != "" {
 		fcmTokensPath := envOr("BLOWUNLOCK_FCM_TOKENS_PATH", filepath.Join(filepath.Dir(dataPath), "fcm_tokens.json"))
 		fcmStore, err := store.NewFCMStore(fcmTokensPath)
@@ -51,6 +54,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("load fcm credentials: %v", err)
 		}
+		fcmDispatcher.StartTokenRefresher(bgCtx)
 		srv.SetFCM(fcmStore, fcmDispatcher)
 		log.Printf("FCM wake enabled (project=%s)", fcmDispatcher.ProjectID())
 	}

@@ -260,6 +260,21 @@ func TestSecurityControls(t *testing.T) {
 		t.Fatalf("expected 401 on unauthenticated wake WS")
 	}
 
+	// Authenticated ping succeeds, unauthenticated ping returns 401
+	pingReqBad, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/phone/ping", nil)
+	pingRespBad, err := http.DefaultClient.Do(pingReqBad)
+	if err != nil || pingRespBad.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated /api/phone/ping")
+	}
+	_ = pingRespBad.Body.Close()
+	pingReqOK, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/phone/ping", nil)
+	pingReqOK.Header.Set("Authorization", "Bearer "+testAdminSecret)
+	pingRespOK, err := http.DefaultClient.Do(pingReqOK)
+	if err != nil || pingRespOK.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on authenticated /api/phone/ping")
+	}
+	_ = pingRespOK.Body.Close()
+
 	// 2. Browser Origin header blocked (CSWSH defense)
 	_, wsResp, err = dialWS(t, ts.URL+"/relay", http.Header{"Origin": []string{"https://evil.example"}})
 	if err == nil || wsResp.StatusCode != http.StatusForbidden {

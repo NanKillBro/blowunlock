@@ -14,19 +14,28 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.Process
+import android.os.SystemClock
+import android.util.Base64
 import androidx.core.app.NotificationCompat
 import dev.blowunlock.app.data.DeviceStore
 import dev.blowunlock.app.data.EventLogStore
+import dev.blowunlock.app.data.ServerConfig
 import dev.blowunlock.app.network.BluetoothUnlockServer
 import dev.blowunlock.app.network.RelaySessionClient
+import dev.blowunlock.app.network.UnlockTransport
 import dev.blowunlock.app.ui.MainActivity
+import dev.blowunlock.protocol.PacketFraming
+import dev.blowunlock.protocol.PhoneWsAckMessage
+import dev.blowunlock.protocol.PhoneWsInboundMessage
+import dev.blowunlock.protocol.PhoneWsRelayCloseMessage
+import dev.blowunlock.protocol.PhoneWsRelayFrameMessage
 import dev.blowunlock.protocol.ProtocolJson
 import dev.blowunlock.protocol.WakeMessage
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -36,13 +45,18 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.encodeToString
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import java.io.IOException
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.min
 
 enum class ConnectionStatus {
@@ -53,6 +67,39 @@ enum class ConnectionStatus {
     ERROR
 }
 
+private class DirectWsUnlockTransport(
+    private val ws: WebSocket,
+    private val sessionId: String,
+    override val transportName: String = "Cloud"
+) : UnlockTransport {
+    private val closed = AtomicBoolean(false)
+
+    override fun sendFrame(frame: ByteArray) {
+        if (closed.get()) throw IOException("Direct relay session already closed")
+        val msg = ProtocolJson.codec.encodeToString(
+            PhoneWsRelayFrameMessage(
+                sessionId = sessionId,
+                dataB64 = Base64.encodeToString(frame, Base64.NO_WRAP)
+            )
+        )
+        if (!ws.send(msg)) {
+            throw IOException("Direct WebSocket send failed (connection closed)")
+        }
+    }
+
+    override fun close(reason: String) {
+        if (!closed.compareAndSet(false, true)) return
+        val msg = ProtocolJson.codec.encodeToString(
+            PhoneWsRelayCloseMessage(
+                sessionId = sessionId,
+                code = 1000,
+                reason = reason
+            )
+        )
+        ws.send(msg)
+    }
+}
+
 class RelayWakeService : Service() {
 
     companion object {
@@ -61,6 +108,7 @@ class RelayWakeService : Service() {
         const val ACTION_RECONNECT = "dev.blowunlock.RECONNECT"
         const val ACTION_SYNC = "dev.blowunlock.SYNC"
         const val ACTION_RETRY_BT = "dev.blowunlock.RETRY_BT"
+        const val ACTION_PING = "dev.blowunlock.PING"
 
         private const val CHANNEL_SERVICE = "blowunlock_service"
         private const val NOTIF_SERVICE_ID = 101
@@ -68,6 +116,8 @@ class RelayWakeService : Service() {
         val isRunning = MutableStateFlow(false)
         val status = MutableStateFlow(ConnectionStatus.STOPPED)
         val statusDetail = MutableStateFlow("Stopped")
+        val directRelayActive = MutableStateFlow(false)
+        val lastWsPingMs = MutableStateFlow<Long?>(null)
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -89,36 +139,34 @@ class RelayWakeService : Service() {
     @Volatile
     private var waitingBackoff = false
     private var backoffMs = 2_000L
+    @Volatile
+    private var pingSentElapsedMs = 0L
+
+    private val pendingDirectFrames = ConcurrentHashMap<String, CompletableDeferred<ByteArray>>()
 
     private lateinit var connectivityManager: ConnectivityManager
     private var netRegistered = false
     private var receiversRegistered = false
 
+    // Track the active default network so Wi-Fi-only mode disconnects cleanly on 4G handoff
+    // or when Wi-Fi loses validation (e.g. Private DNS drop).
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             val transport = describeNetwork(network)
-            EventLogStore.log("NET", "Network available ($transport)")
-            if (store.loadConfig().serviceEnabled && status.value != ConnectionStatus.CONNECTED) {
-                backoffMs = 1_000L
-                scheduleConnect(immediate = true)
-            }
+            EventLogStore.log("NET", "Default network available ($transport)")
+            evaluateNetworkPolicy(network)
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            evaluateNetworkPolicy(network, networkCapabilities)
         }
 
         override fun onLost(network: Network) {
-            if (!hasInternet()) {
-                EventLogStore.log("NET", "All internet lost; pausing WebSocket retries")
-                if (store.loadConfig().serviceEnabled) {
-                    synchronized(wsLock) {
-                        connectJob?.cancel()
-                        connectJob = null
-                        waitingBackoff = false
-                        activeWs?.cancel()
-                        activeWs = null
-                    }
-                    status.value = ConnectionStatus.OFFLINE
-                    statusDetail.value = "Offline (paused)"
-                    refreshServiceNotification()
-                }
+            val cfg = store.loadConfig()
+            if (!cfg.serviceEnabled) return
+            if (!isWsNetworkAllowed(cfg, null)) {
+                EventLogStore.log("NET", "Default network lost; pausing WebSocket")
+                pauseWebSocketForPolicy(cfg, "network lost")
             }
         }
     }
@@ -196,6 +244,9 @@ class RelayWakeService : Service() {
                 EventLogStore.log("BT", "Manual Bluetooth listener retry requested")
                 syncTransports(actionName = actionName, forceBtRestart = true)
             }
+            ACTION_PING -> {
+                sendWsPingNow()
+            }
             ACTION_START -> {
                 store.setServiceEnabled(true)
                 syncTransports(actionName = actionName)
@@ -223,7 +274,7 @@ class RelayWakeService : Service() {
         val cfg = store.loadConfig()
         EventLogStore.log(
             "SVC",
-            "App task removed from recents (ws=${cfg.serviceEnabled}, bt=${cfg.btFallbackEnabled}, btStatus=${BluetoothUnlockServer.btStatus.value})"
+            "App task removed from recents (ws=${cfg.serviceEnabled}, wifiOnly=${cfg.wsWifiOnly}, bt=${cfg.btFallbackEnabled}, btStatus=${BluetoothUnlockServer.btStatus.value})"
         )
         super.onTaskRemoved(rootIntent)
     }
@@ -266,12 +317,56 @@ class RelayWakeService : Service() {
         }
 
         if (cfg.serviceEnabled) {
-            backoffMs = 1_000L
-            scheduleConnect(immediate = true)
             registerNetworkWatcher()
+            if (isWsNetworkAllowed(cfg)) {
+                backoffMs = 1_000L
+                scheduleConnect(immediate = true)
+            } else {
+                pauseWebSocketForPolicy(cfg, if (cfg.wsWifiOnly) "non-wifi" else "offline")
+            }
         } else {
             stopWebSocketOnly()
             unregisterNetworkWatcher()
+        }
+        refreshServiceNotification()
+    }
+
+    private fun evaluateNetworkPolicy(network: Network, explicitCaps: NetworkCapabilities? = null) {
+        val cfg = store.loadConfig()
+        if (!cfg.serviceEnabled) return
+        val caps = explicitCaps ?: connectivityManager.getNetworkCapabilities(network)
+        if (isCapsAllowedForWs(cfg, caps)) {
+            if (status.value != ConnectionStatus.CONNECTED) {
+                backoffMs = 1_000L
+                scheduleConnect(immediate = true)
+            }
+        } else {
+            pauseWebSocketForPolicy(cfg, if (cfg.wsWifiOnly) "non-wifi" else "offline")
+        }
+    }
+
+    private fun pauseWebSocketForPolicy(cfg: ServerConfig, reason: String) {
+        val hadActive = synchronized(wsLock) {
+            val active = activeWs != null || connectJob != null
+            connectJob?.cancel()
+            connectJob = null
+            waitingBackoff = false
+            // Send clean close(1000) so the VPS immediately evicts this WS and falls back to FCM.
+            activeWs?.close(1000, reason)
+            activeWs = null
+            active
+        }
+        failPendingDirectSessions("WebSocket paused ($reason)")
+        directRelayActive.value = false
+        lastWsPingMs.value = null
+        status.value = ConnectionStatus.OFFLINE
+        statusDetail.value = if (cfg.wsWifiOnly && hasInternet()) {
+            "Paused (Wi-Fi only)"
+        } else {
+            "Offline (paused)"
+        }
+        if (hadActive) {
+            EventLogStore.log("WS", "Paused ($reason)")
         }
         refreshServiceNotification()
     }
@@ -286,10 +381,21 @@ class RelayWakeService : Service() {
             activeWs = null
             active
         }
+        failPendingDirectSessions("WebSocket stopped ($reason)")
+        directRelayActive.value = false
+        lastWsPingMs.value = null
         status.value = ConnectionStatus.STOPPED
         statusDetail.value = "Stopped"
         if (hadActive) {
             EventLogStore.log("WS", "Disconnected ($reason)")
+        }
+    }
+
+    private fun failPendingDirectSessions(reason: String) {
+        val err = IllegalStateException(reason)
+        val keys = pendingDirectFrames.keys.toList()
+        for (k in keys) {
+            pendingDirectFrames.remove(k)?.completeExceptionally(err)
         }
     }
 
@@ -302,11 +408,8 @@ class RelayWakeService : Service() {
 
     private fun registerNetworkWatcher() {
         if (netRegistered) return
-        val req = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .build()
         try {
-            connectivityManager.registerNetworkCallback(req, networkCallback)
+            connectivityManager.registerDefaultNetworkCallback(networkCallback)
             netRegistered = true
         } catch (e: Exception) {
             EventLogStore.log("NET", "Failed registering network callback: ${e.javaClass.simpleName}: ${e.message}")
@@ -356,6 +459,22 @@ class RelayWakeService : Service() {
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
+    private fun isWsNetworkAllowed(cfg: ServerConfig, network: Network? = connectivityManager.activeNetwork): Boolean {
+        val net = network ?: return false
+        val caps = connectivityManager.getNetworkCapabilities(net) ?: return false
+        return isCapsAllowedForWs(cfg, caps)
+    }
+
+    private fun isCapsAllowedForWs(cfg: ServerConfig, caps: NetworkCapabilities?): Boolean {
+        if (caps == null) return false
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+        if (!cfg.wsWifiOnly) return true
+        // Require validated Wi-Fi (not cellular) so broken/unvalidated Wi-Fi falls back cleanly to FCM.
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
     private fun describeNetwork(network: Network?): String {
         val caps = network?.let { connectivityManager.getNetworkCapabilities(it) } ?: return "unknown"
         return when {
@@ -376,12 +495,10 @@ class RelayWakeService : Service() {
             waitingBackoff = !immediate
             connectJob = scope.launch {
                 if (!immediate) {
-                    if (!hasInternet()) {
+                    val cfgCheck = store.loadConfig()
+                    if (!isWsNetworkAllowed(cfgCheck)) {
                         waitingBackoff = false
-                        status.value = ConnectionStatus.OFFLINE
-                        statusDetail.value = "Offline (paused)"
-                        refreshServiceNotification()
-                        EventLogStore.log("WS", "Skipped retry while offline")
+                        pauseWebSocketForPolicy(cfgCheck, if (cfgCheck.wsWifiOnly) "non-wifi" else "offline")
                         return@launch
                     }
                     delay(backoffMs)
@@ -403,11 +520,8 @@ class RelayWakeService : Service() {
             refreshServiceNotification()
             return
         }
-        if (!hasInternet()) {
-            status.value = ConnectionStatus.OFFLINE
-            statusDetail.value = "Offline (paused)"
-            refreshServiceNotification()
-            EventLogStore.log("WS", "No internet; waiting for network")
+        if (!isWsNetworkAllowed(cfg)) {
+            pauseWebSocketForPolicy(cfg, if (cfg.wsWifiOnly) "non-wifi" else "offline")
             return
         }
 
@@ -416,17 +530,25 @@ class RelayWakeService : Service() {
             .replaceFirst("http://", "ws://", ignoreCase = true)
             .trimEnd('/')
         val encodedPhoneId = URLEncoder.encode(cfg.phoneId, "UTF-8")
-        val url = "$wsBase/api/phone/ws?phoneId=$encodedPhoneId"
+        val url = "$wsBase/api/phone/ws?phoneId=$encodedPhoneId&direct=1"
 
         status.value = ConnectionStatus.CONNECTING
         statusDetail.value = "Connecting to relay..."
         refreshServiceNotification()
-        EventLogStore.log("WS", "Connecting (${describeNetwork(connectivityManager.activeNetwork)})")
+        EventLogStore.log("WS", "Connecting (${describeNetwork(connectivityManager.activeNetwork)}, wifiOnly=${cfg.wsWifiOnly})")
 
-        val req = Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer ${cfg.adminSecret}")
-            .build()
+        val req = try {
+            Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer ${cfg.adminSecret}")
+                .build()
+        } catch (e: Exception) {
+            status.value = ConnectionStatus.ERROR
+            statusDetail.value = "Invalid VPS URL"
+            refreshServiceNotification()
+            EventLogStore.log("WS", "Invalid relay URL: ${e.javaClass.simpleName}")
+            return
+        }
 
         synchronized(wsLock) {
             if (!store.isServiceEnabled()) return
@@ -439,21 +561,59 @@ class RelayWakeService : Service() {
                             return
                         }
                     }
+                    val directSupported = response.header("X-Direct-Relay") == "1"
                     backoffMs = 2_000L
+                    directRelayActive.value = directSupported
                     status.value = ConnectionStatus.CONNECTED
-                    statusDetail.value = "Connected"
+                    statusDetail.value = if (store.isWsWifiOnlyEnabled()) "Connected (Wi-Fi)" else "Connected"
                     refreshServiceNotification()
-                    EventLogStore.log("WS", "Connected to relay")
+                    EventLogStore.log("WS", "Connected to relay (direct=$directSupported)")
+                    sendWsPingNow(webSocket)
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    if (text == "pong") return
-                    try {
-                        val wake = ProtocolJson.codec.decodeFromString<WakeMessage>(text)
-                        if (wake.type == "unlock_wake" && wake.sessionId.isNotBlank()) {
-                            handleWake(wake)
+                    if (text == "pong") {
+                        val sentAt = pingSentElapsedMs
+                        if (sentAt > 0L) {
+                            lastWsPingMs.value = (SystemClock.elapsedRealtime() - sentAt).coerceAtLeast(1L)
+                            pingSentElapsedMs = 0L
                         }
+                        return
+                    }
+                    val env = try {
+                        ProtocolJson.codec.decodeFromString<PhoneWsInboundMessage>(text)
                     } catch (_: Exception) {
+                        return
+                    }
+                    when (env.type) {
+                        "unlock_wake" -> {
+                            if (env.sessionId.isBlank() || env.joinToken.isBlank()) return
+                            if (env.direct) {
+                                handleDirectWake(webSocket, env)
+                            } else {
+                                val localVps = store.getVpsUrl()
+                                if (localVps.isBlank()) return
+                                handleWake(
+                                    WakeMessage(
+                                        type = env.type,
+                                        sessionId = env.sessionId,
+                                        relayUrl = RelaySessionClient.deriveRelayUrl(localVps),
+                                        joinToken = env.joinToken
+                                    )
+                                )
+                            }
+                        }
+                        "relay_frame" -> {
+                            if (env.sessionId.isBlank() || env.dataB64.isBlank() || env.dataB64.length > 200_000) return
+                            val raw = runCatching { Base64.decode(env.dataB64, Base64.DEFAULT) }.getOrNull() ?: return
+                            pendingDirectFrames.remove(env.sessionId)?.complete(raw)
+                        }
+                        "relay_close" -> {
+                            if (env.sessionId.isBlank()) return
+                            pendingDirectFrames.remove(env.sessionId)?.completeExceptionally(
+                                IllegalStateException("Relay closed (${env.code}: ${env.reason})")
+                            )
+                        }
                     }
                 }
 
@@ -466,17 +626,25 @@ class RelayWakeService : Service() {
                         if (webSocket !== activeWs) return
                         activeWs = null
                     }
+                    failPendingDirectSessions("WebSocket failure")
+                    directRelayActive.value = false
+                    lastWsPingMs.value = null
                     val code = response?.code
                     val reason = t.message ?: t.javaClass.simpleName
                     EventLogStore.log("WS", "Failure (http=${code ?: "none"}): $reason")
-                    status.value = if (!hasInternet()) ConnectionStatus.OFFLINE else ConnectionStatus.ERROR
-                    statusDetail.value = when {
-                        code == 401 -> "Unauthorized (check secret)"
-                        !hasInternet() -> "Offline (paused)"
-                        else -> "Disconnected, retrying..."
+                    val curCfg = store.loadConfig()
+                    if (!isWsNetworkAllowed(curCfg)) {
+                        pauseWebSocketForPolicy(curCfg, if (curCfg.wsWifiOnly) "non-wifi" else "offline")
+                        return
+                    }
+                    status.value = ConnectionStatus.ERROR
+                    statusDetail.value = if (code == 401) {
+                        "Unauthorized (check secret)"
+                    } else {
+                        "Disconnected, retrying..."
                     }
                     refreshServiceNotification()
-                    if (code != 401 && store.loadConfig().serviceEnabled) {
+                    if (code != 401 && curCfg.serviceEnabled) {
                         scheduleConnect(immediate = false)
                     }
                 }
@@ -486,29 +654,122 @@ class RelayWakeService : Service() {
                         if (webSocket !== activeWs) return
                         activeWs = null
                     }
+                    failPendingDirectSessions("WebSocket closed ($code)")
+                    directRelayActive.value = false
+                    lastWsPingMs.value = null
                     EventLogStore.log("WS", "Closed (code=$code, reason=${reason.ifBlank { "none" }})")
-                    if (store.loadConfig().serviceEnabled) {
-                        status.value = ConnectionStatus.CONNECTING
-                        statusDetail.value = "Reconnecting..."
-                        refreshServiceNotification()
-                        scheduleConnect(immediate = false)
+                    val curCfg = store.loadConfig()
+                    if (curCfg.serviceEnabled) {
+                        if (!isWsNetworkAllowed(curCfg)) {
+                            pauseWebSocketForPolicy(curCfg, if (curCfg.wsWifiOnly) "non-wifi" else "offline")
+                        } else {
+                            status.value = ConnectionStatus.CONNECTING
+                            statusDetail.value = "Reconnecting..."
+                            refreshServiceNotification()
+                            scheduleConnect(immediate = false)
+                        }
                     }
                 }
             })
         }
     }
 
-    fun handleWake(wake: WakeMessage) {
-        EventLogStore.log("WS", "Unlock wake received (sid=${wake.sessionId.take(8)}...)")
+    private fun sendWsPingNow(wsOverride: WebSocket? = null) {
+        val ws = wsOverride ?: synchronized(wsLock) { activeWs } ?: return
+        pingSentElapsedMs = SystemClock.elapsedRealtime()
+        if (!ws.send("ping")) {
+            pingSentElapsedMs = 0L
+        }
+    }
+
+    private fun handleDirectWake(webSocket: WebSocket, env: PhoneWsInboundMessage) {
+        val wakeStartMs = SystemClock.elapsedRealtime()
+        val frameDeferred = CompletableDeferred<ByteArray>()
+        pendingDirectFrames[env.sessionId] = frameDeferred
+
+        // Acknowledge immediately so VPS cancels the 500ms FCM fallback timer and flushes 0xB1 directly.
+        val ackJson = ProtocolJson.codec.encodeToString(
+            PhoneWsAckMessage(sessionId = env.sessionId, joinToken = env.joinToken)
+        )
+        if (!webSocket.send(ackJson)) {
+            pendingDirectFrames.remove(env.sessionId)
+            EventLogStore.log("WS", "Direct wake ACK send failed")
+            return
+        }
+
+        EventLogStore.log("WS", "Direct unlock wake received (0-RTT relay)")
         scope.launch {
             UnlockPromptLauncher.withPartialWakeLock(applicationContext, "blowunlock:ws_wake", 10_000L) {
+                val prewarmed = UnlockPromptLauncher.prewarmSinglePc(store)
+                try {
+                    val rawFrame = withTimeout(RelaySessionClient.DEFAULT_UNLOCK_TIMEOUT_MS) {
+                        frameDeferred.await()
+                    }
+                    val netElapsedMs = SystemClock.elapsedRealtime() - wakeStartMs
+                    val reader = PacketFraming.StreamFrameReader()
+                    reader.feed(rawFrame)
+                    val frame = reader.poll() ?: throw IllegalStateException("Incomplete direct relay frame")
+                    val transport = DirectWsUnlockTransport(webSocket, env.sessionId, "Cloud")
+                    val session = RelaySessionClient.decodeUnlockRequestFrame(
+                        frame = frame,
+                        sessionId = env.sessionId,
+                        transport = transport,
+                        netElapsedMs = netElapsedMs
+                    ) { deviceId ->
+                        if (prewarmed != null && prewarmed.deviceId == deviceId) {
+                            prewarmed.encryptionKey.await()
+                        } else {
+                            val pc = store.findByDeviceId(deviceId) ?: return@decodeUnlockRequestFrame null
+                            store.decryptEncryptionKey(pc)
+                        }
+                    }
+                    UnlockPromptLauncher.present(
+                        context = applicationContext,
+                        store = store,
+                        session = session,
+                        prewarmed = prewarmed,
+                        wakeStartElapsedMs = wakeStartMs
+                    )
+                } catch (e: Exception) {
+                    prewarmed?.cancelUnused()
+                    pendingDirectFrames.remove(env.sessionId)
+                    runCatching {
+                        webSocket.send(
+                            ProtocolJson.codec.encodeToString(
+                                PhoneWsRelayCloseMessage(sessionId = env.sessionId, code = 1000, reason = "error")
+                            )
+                        )
+                    }
+                    EventLogStore.log("WS", "Direct unlock failed: ${e.message ?: e.javaClass.simpleName}")
+                }
+            }
+        }
+    }
+
+    fun handleWake(wake: WakeMessage) {
+        val wakeStartMs = SystemClock.elapsedRealtime()
+        EventLogStore.log("WS", "Unlock wake received")
+        scope.launch {
+            UnlockPromptLauncher.withPartialWakeLock(applicationContext, "blowunlock:ws_wake", 10_000L) {
+                val prewarmed = UnlockPromptLauncher.prewarmSinglePc(store)
                 try {
                     val session = sessionClient.openUnlockSession(wake) { deviceId ->
-                        val pc = store.findByDeviceId(deviceId) ?: return@openUnlockSession null
-                        store.decryptEncryptionKey(pc)
+                        if (prewarmed != null && prewarmed.deviceId == deviceId) {
+                            prewarmed.encryptionKey.await()
+                        } else {
+                            val pc = store.findByDeviceId(deviceId) ?: return@openUnlockSession null
+                            store.decryptEncryptionKey(pc)
+                        }
                     }
-                    UnlockPromptLauncher.present(applicationContext, store, session)
+                    UnlockPromptLauncher.present(
+                        context = applicationContext,
+                        store = store,
+                        session = session,
+                        prewarmed = prewarmed,
+                        wakeStartElapsedMs = wakeStartMs
+                    )
                 } catch (e: Exception) {
+                    prewarmed?.cancelUnused()
                     EventLogStore.log("WS", "Unlock session failed: ${e.message ?: e.javaClass.simpleName}")
                 }
             }

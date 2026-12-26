@@ -8,13 +8,19 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 object EventLogStore {
     private const val MAX_LINES = 300
     private const val FILE_NAME = "events.log"
 
     private val lock = Any()
-    private val fmt = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US)
+    private val fmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
+    private val urlPathRegex = Regex("""((?:https?|wss?)://[^/\s"'<>]+)/[^\s"'<>]+""", RegexOption.IGNORE_CASE)
+    private val bearerRegex = Regex("""Bearer\s+\S+""", RegexOption.IGNORE_CASE)
+    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "blowunlock-eventlog-io").apply { isDaemon = true }
+    }
 
     private var logFile: File? = null
     private val buffer = ArrayDeque<String>(MAX_LINES)
@@ -40,27 +46,38 @@ object EventLogStore {
 
     fun log(tag: String, message: String) {
         val ts = synchronized(fmt) { fmt.format(Date()) }
-        val sanitized = message.replace('\n', ' ').replace('\r', ' ').take(300)
+        val sanitized = message
+            .replace('\n', ' ')
+            .replace('\r', ' ')
+            .let { bearerRegex.replace(it, "Bearer <REDACTED>") }
+            .let { urlPathRegex.replace(it, "$1/<REDACTED>") }
+            .take(300)
         val line = "$ts [$tag] $sanitized"
+        val snapshot: List<String>
+        val file: File?
         synchronized(lock) {
             if (buffer.size >= MAX_LINES) {
                 buffer.removeFirst()
             }
             buffer.addLast(line)
-            val snapshot = buffer.toList()
+            snapshot = buffer.toList()
             _entries.value = snapshot
-            persistLocked(snapshot)
+            file = logFile
+        }
+        if (file != null) {
+            ioExecutor.execute { persistFile(file, snapshot) }
         }
     }
 
     fun clear() {
+        val file: File?
         synchronized(lock) {
             buffer.clear()
             _entries.value = emptyList()
-            try {
-                logFile?.writeText("", Charsets.UTF_8)
-            } catch (_: Exception) {
-            }
+            file = logFile
+        }
+        if (file != null) {
+            ioExecutor.execute { persistFile(file, emptyList()) }
         }
     }
 
@@ -68,8 +85,7 @@ object EventLogStore {
         buffer.joinToString("\n")
     }
 
-    private fun persistLocked(lines: List<String>) {
-        val file = logFile ?: return
+    private fun persistFile(file: File, lines: List<String>) {
         try {
             file.writeText(lines.joinToString("\n") + if (lines.isNotEmpty()) "\n" else "", Charsets.UTF_8)
         } catch (_: Exception) {

@@ -94,7 +94,42 @@ data class WakeMessage(
     val type: String = "",
     val sessionId: String = "",
     val relayUrl: String = "",
-    val joinToken: String = ""
+    val joinToken: String = "",
+    val direct: Boolean = false
+)
+
+@Serializable
+data class PhoneWsInboundMessage(
+    val type: String = "",
+    val sessionId: String = "",
+    val relayUrl: String = "",
+    val joinToken: String = "",
+    val direct: Boolean = false,
+    val dataB64: String = "",
+    val code: Int = 0,
+    val reason: String = ""
+)
+
+@Serializable
+data class PhoneWsAckMessage(
+    val type: String = "unlock_ack",
+    val sessionId: String,
+    val joinToken: String
+)
+
+@Serializable
+data class PhoneWsRelayFrameMessage(
+    val type: String = "relay_frame",
+    val sessionId: String,
+    val dataB64: String
+)
+
+@Serializable
+data class PhoneWsRelayCloseMessage(
+    val type: String = "relay_close",
+    val sessionId: String,
+    val code: Int = 1000,
+    val reason: String = ""
 )
 
 @Serializable

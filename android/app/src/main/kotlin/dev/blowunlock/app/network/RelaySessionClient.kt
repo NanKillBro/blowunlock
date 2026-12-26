@@ -1,6 +1,7 @@
 package dev.blowunlock.app.network
 
 import android.os.Build
+import android.os.SystemClock
 import dev.blowunlock.protocol.ClaimPairingRequest
 import dev.blowunlock.protocol.ClaimPairingResponse
 import dev.blowunlock.protocol.FramedPacket
@@ -32,6 +33,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 data class PairingDraft(
@@ -55,7 +57,9 @@ class WebSocketUnlockTransport(
     override val transportName: String = "Cloud"
 ) : UnlockTransport {
     override fun sendFrame(frame: ByteArray) {
-        ws.send(frame.toByteString())
+        if (!ws.send(frame.toByteString())) {
+            throw IOException("WebSocket send failed (connection closed)")
+        }
     }
 
     override fun close(reason: String) {
@@ -70,7 +74,9 @@ class ActiveUnlockSession(
     val program: String,
     val unlockToken: String,
     val encryptionKey: String,
-    private val transport: UnlockTransport
+    private val transport: UnlockTransport,
+    val netElapsedMs: Long = -1L,
+    val decryptElapsedMs: Long = -1L
 ) {
     val transportName: String get() = transport.transportName
 
@@ -98,8 +104,8 @@ class ActiveUnlockSession(
             PacketFraming.PACKET_ID_UNLOCK_RESPONSE,
             respJson.toByteArray(Charsets.UTF_8)
         )
-        transport.sendFrame(frame)
-        transport.close(errorCode)
+        runCatching { transport.sendFrame(frame) }
+        runCatching { transport.close(errorCode) }
     }
 
     fun close() {
@@ -242,22 +248,33 @@ class RelaySessionClient(
     suspend fun openUnlockSession(
         wake: WakeMessage,
         timeoutMs: Long = DEFAULT_UNLOCK_TIMEOUT_MS,
-        resolveEncryptionKey: (deviceId: String) -> String?
+        resolveEncryptionKey: suspend (deviceId: String) -> String?
     ): ActiveUnlockSession = withContext(Dispatchers.IO) {
+        val netStartMs = SystemClock.elapsedRealtime()
         val packetDeferred = CompletableDeferred<FramedPacket>()
         val reader = PacketFraming.StreamFrameReader()
-        val wsReq = Request.Builder().url(wake.relayUrl).build()
+        // Send single-RTT join via HTTP headers (never query params so proxy access logs never record tokens);
+        // fall back to legacy TEXT join frame if talking to an older relay without X-Relay-Joined: 1.
+        val wsReq = Request.Builder()
+            .url(wake.relayUrl)
+            .header("X-Relay-SID", wake.sessionId)
+            .header("X-Relay-Token", wake.joinToken)
+            .header("X-Relay-Role", "phone")
+            .header("X-Relay-Version", ProtocolVersions.RELAY)
+            .build()
 
         val ws = http.newWebSocket(wsReq, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                val join = ProtocolJson.codec.encodeToString(
-                    RelayJoinMessage(
-                        sid = wake.sessionId,
-                        token = wake.joinToken,
-                        role = "phone"
+                if (response.header("X-Relay-Joined") != "1") {
+                    val join = ProtocolJson.codec.encodeToString(
+                        RelayJoinMessage(
+                            sid = wake.sessionId,
+                            token = wake.joinToken,
+                            role = "phone"
+                        )
                     )
-                )
-                webSocket.send(join)
+                    webSocket.send(join)
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
@@ -287,49 +304,14 @@ class RelaySessionClient(
 
         try {
             val frame = withTimeout(timeoutMs) { packetDeferred.await() }
-            if (frame.packetId != PacketFraming.PACKET_ID_UNLOCK_REQUEST) {
-                ws.close(1000, "bad packet")
-                throw IllegalStateException("Unexpected packet ID 0x${frame.packetId.toString(16)}")
-            }
-            val outer = ProtocolJson.codec.decodeFromString<PacketUnlockRequest>(
-                frame.data.toString(Charsets.UTF_8)
-            )
-            if (outer.protoVersion != ProtocolVersions.UNLOCK) {
-                sendQuickError(ws, "PROTOCOL_ERROR")
-                throw IllegalStateException("Unsupported unlock protocol ${outer.protoVersion}")
-            }
-            val encKey = resolveEncryptionKey(outer.deviceId)
-            if (encKey == null) {
-                sendQuickError(ws, "NOT_PAIRED")
-                throw IllegalStateException("Unknown deviceId")
-            }
-            val rawEnc = PcbuCrypto.fromHex(outer.encData)
-            if (rawEnc == null) {
-                sendQuickError(ws, "DATA_ERROR")
-                throw IllegalStateException("Invalid hex encData")
-            }
-            val dec = PcbuCrypto.decryptPacket(rawEnc, encKey)
-            if (dec.error != PacketCryptError.NONE) {
-                val err = if (dec.error == PacketCryptError.INVALID_TIMESTAMP) "TIME_ERROR" else "DATA_ERROR"
-                sendQuickError(ws, err)
-                throw IllegalStateException("Unlock decrypt failed: ${dec.error}")
-            }
-            val inner = ProtocolJson.codec.decodeFromString<PacketUnlockRequestData>(
-                dec.payload.toString(Charsets.UTF_8)
-            )
-            if (inner.unlockToken.isBlank()) {
-                sendQuickError(ws, "DATA_ERROR")
-                throw IllegalStateException("Missing unlockToken")
-            }
-
-            ActiveUnlockSession(
+            val netElapsedMs = SystemClock.elapsedRealtime() - netStartMs
+            val transport = WebSocketUnlockTransport(ws, "Cloud")
+            decodeUnlockRequestFrame(
+                frame = frame,
                 sessionId = wake.sessionId,
-                deviceId = outer.deviceId,
-                user = inner.user,
-                program = inner.program,
-                unlockToken = inner.unlockToken,
-                encryptionKey = encKey,
-                transport = WebSocketUnlockTransport(ws, "Cloud")
+                transport = transport,
+                netElapsedMs = netElapsedMs,
+                resolveEncryptionKey = resolveEncryptionKey
             )
         } catch (e: Exception) {
             ws.cancel()
@@ -337,10 +319,34 @@ class RelaySessionClient(
         }
     }
 
+    suspend fun pingRelay(vpsUrl: String, adminSecret: String): Result<Long> = withContext(Dispatchers.IO) {
+        if (vpsUrl.isBlank() || adminSecret.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Missing VPS config"))
+        }
+        val req = Request.Builder()
+            .url("${vpsUrl.trimEnd('/')}/api/phone/ping")
+            .header("Authorization", "Bearer $adminSecret")
+            .get()
+            .build()
+        val startMs = SystemClock.elapsedRealtime()
+        try {
+            http.newCall(req).execute().use { resp ->
+                val rtt = SystemClock.elapsedRealtime() - startMs
+                if (resp.isSuccessful) {
+                    Result.success(rtt)
+                } else {
+                    Result.failure(IllegalStateException("HTTP ${resp.code}"))
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     suspend fun revokeCloudToken(vpsUrl: String, adminSecret: String, cloudToken: String) {
         withContext(Dispatchers.IO) {
             if (vpsUrl.isBlank() || adminSecret.isBlank() || cloudToken.isBlank()) return@withContext
-            val body = """{"token":"$cloudToken"}"""
+            val body = ProtocolJson.codec.encodeToString(mapOf("token" to cloudToken))
             val req = Request.Builder()
                 .url("${vpsUrl.trimEnd('/')}/api/phone/tokens/revoke")
                 .header("Authorization", "Bearer $adminSecret")
@@ -419,15 +425,72 @@ class RelaySessionClient(
                 .trimEnd('/')
             return "$wsBase/relay"
         }
-    }
 
-    private fun sendQuickError(ws: WebSocket, code: String) {
-        val respJson = ProtocolJson.codec.encodeToString(PacketUnlockResponse(error = code, encData = ""))
-        val frame = PacketFraming.encode(
-            PacketFraming.PACKET_ID_UNLOCK_RESPONSE,
-            respJson.toByteArray(Charsets.UTF_8)
-        )
-        ws.send(frame.toByteString())
-        ws.close(1000, code)
+        suspend fun decodeUnlockRequestFrame(
+            frame: FramedPacket,
+            sessionId: String,
+            transport: UnlockTransport,
+            netElapsedMs: Long = -1L,
+            resolveEncryptionKey: suspend (deviceId: String) -> String?
+        ): ActiveUnlockSession {
+            if (frame.packetId != PacketFraming.PACKET_ID_UNLOCK_REQUEST) {
+                transport.close("bad packet")
+                throw IllegalStateException("Unexpected packet ID 0x${frame.packetId.toString(16)}")
+            }
+            val outer = ProtocolJson.codec.decodeFromString<PacketUnlockRequest>(
+                frame.data.toString(Charsets.UTF_8)
+            )
+            if (outer.protoVersion != ProtocolVersions.UNLOCK) {
+                sendQuickError(transport, "PROTOCOL_ERROR")
+                throw IllegalStateException("Unsupported unlock protocol ${outer.protoVersion}")
+            }
+            val decStartMs = SystemClock.elapsedRealtime()
+            val encKey = resolveEncryptionKey(outer.deviceId)
+            if (encKey == null) {
+                sendQuickError(transport, "NOT_PAIRED")
+                throw IllegalStateException("Unknown deviceId")
+            }
+            val rawEnc = PcbuCrypto.fromHex(outer.encData)
+            if (rawEnc == null) {
+                sendQuickError(transport, "DATA_ERROR")
+                throw IllegalStateException("Invalid hex encData")
+            }
+            val dec = PcbuCrypto.decryptPacket(rawEnc, encKey)
+            if (dec.error != PacketCryptError.NONE) {
+                val err = if (dec.error == PacketCryptError.INVALID_TIMESTAMP) "TIME_ERROR" else "DATA_ERROR"
+                sendQuickError(transport, err)
+                throw IllegalStateException("Unlock decrypt failed: ${dec.error}")
+            }
+            val inner = ProtocolJson.codec.decodeFromString<PacketUnlockRequestData>(
+                dec.payload.toString(Charsets.UTF_8)
+            )
+            if (inner.unlockToken.isBlank()) {
+                sendQuickError(transport, "DATA_ERROR")
+                throw IllegalStateException("Missing unlockToken")
+            }
+            val decryptElapsedMs = SystemClock.elapsedRealtime() - decStartMs
+
+            return ActiveUnlockSession(
+                sessionId = sessionId,
+                deviceId = outer.deviceId,
+                user = inner.user,
+                program = inner.program,
+                unlockToken = inner.unlockToken,
+                encryptionKey = encKey,
+                transport = transport,
+                netElapsedMs = netElapsedMs,
+                decryptElapsedMs = decryptElapsedMs
+            )
+        }
+
+        private fun sendQuickError(transport: UnlockTransport, code: String) {
+            val respJson = ProtocolJson.codec.encodeToString(PacketUnlockResponse(error = code, encData = ""))
+            val frame = PacketFraming.encode(
+                PacketFraming.PACKET_ID_UNLOCK_RESPONSE,
+                respJson.toByteArray(Charsets.UTF_8)
+            )
+            transport.sendFrame(frame)
+            transport.close(code)
+        }
     }
 }

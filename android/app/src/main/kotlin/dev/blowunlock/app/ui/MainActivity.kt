@@ -17,7 +17,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -30,11 +32,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
@@ -42,9 +47,11 @@ import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -84,10 +91,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -108,6 +118,7 @@ import dev.blowunlock.app.security.SecureKeyVault
 import dev.blowunlock.app.service.ConnectionStatus
 import dev.blowunlock.app.service.FcmRegistrar
 import dev.blowunlock.app.service.RelayWakeService
+import dev.blowunlock.app.service.UnlockPromptLauncher
 import dev.blowunlock.app.ui.theme.BlowUnlockTheme
 import kotlinx.coroutines.launch
 
@@ -174,6 +185,7 @@ class MainActivity : AppCompatActivity() {
                     initialFcmSupported = FcmRegistrar.ensureInitialized(this),
                     onSyncService = { syncBackgroundService() },
                     onReconnectService = { sendServiceAction(RelayWakeService.ACTION_RECONNECT) },
+                    onPingWs = { sendServiceAction(RelayWakeService.ACTION_PING) },
                     onRetryBt = { sendServiceAction(RelayWakeService.ACTION_RETRY_BT) },
                     onRequestBtPermission = { cb -> requestBtConnectPermission(cb) },
                     onRequestOverlayPermission = { cb -> requestOverlayPermission(cb) },
@@ -334,6 +346,7 @@ private fun MainScreen(
     initialFcmSupported: Boolean,
     onSyncService: () -> Unit,
     onReconnectService: () -> Unit,
+    onPingWs: () -> Unit,
     onRetryBt: () -> Unit,
     onRequestBtPermission: ((Boolean) -> Unit) -> Unit,
     onRequestOverlayPermission: ((Boolean) -> Unit) -> Unit,
@@ -360,6 +373,7 @@ private fun MainScreen(
     val defaultDeviceName = remember { store.getDefaultDeviceName() }
     var secretVisible by remember { mutableStateOf(false) }
     var wsEnabled by remember { mutableStateOf(initialCfg.serviceEnabled) }
+    var wsWifiOnly by remember { mutableStateOf(initialCfg.wsWifiOnly) }
     var btEnabled by remember { mutableStateOf(initialCfg.btFallbackEnabled) }
     var fcmEnabled by remember { mutableStateOf(initialCfg.fcmEnabled) }
     var hasOverlayPerm by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
@@ -399,13 +413,37 @@ private fun MainScreen(
 
     val connStatus by RelayWakeService.status.collectAsState()
     val connDetail by RelayWakeService.statusDetail.collectAsState()
+    val directRelayActive by RelayWakeService.directRelayActive.collectAsState()
+    val wsPingMs by RelayWakeService.lastWsPingMs.collectAsState()
     val btDetail by BluetoothUnlockServer.btStatus.collectAsState()
     val fcmDetail by FcmRegistrar.fcmStatus.collectAsState()
+    val lastUnlockPerf by UnlockPromptLauncher.lastUnlockPerf.collectAsState()
     val logEntries by EventLogStore.entries.collectAsState()
+
+    var httpPingMs by remember { mutableStateOf<Long?>(null) }
+    var pingBusy by remember { mutableStateOf(false) }
+
+    fun triggerPing() {
+        if (vpsUrl.isBlank() || adminSecret.isBlank()) return
+        if (wsEnabled && connStatus == ConnectionStatus.CONNECTED) {
+            onPingWs()
+        } else {
+            scope.launch {
+                pingBusy = true
+                val res = relayClient.pingRelay(vpsUrl, adminSecret)
+                pingBusy = false
+                httpPingMs = res.getOrNull()
+            }
+        }
+    }
 
     LaunchedEffect(Unit) {
         if (fcmEnabled && fcmSupported && vpsUrl.isNotBlank() && adminSecret.isNotBlank()) {
             FcmRegistrar.syncRegistration(context, store, relayClient)
+        }
+        if (vpsUrl.isNotBlank() && adminSecret.isBlank().not() && !(wsEnabled && connStatus == ConnectionStatus.CONNECTED)) {
+            val res = relayClient.pingRelay(vpsUrl, adminSecret)
+            httpPingMs = res.getOrNull()
         }
     }
 
@@ -495,6 +533,7 @@ private fun MainScreen(
                 ExtendedFloatingActionButton(
                     onClick = {
                         if (vpsUrl.isBlank() || adminSecret.isBlank()) {
+                            selectedTab = TAB_SETTINGS
                             scope.launch { snackbar.showSnackbar(context.getString(R.string.msg_enter_vps_first)) }
                         } else {
                             showPairDialog = true
@@ -515,6 +554,17 @@ private fun MainScreen(
             )
         } else if (selectedTab == TAB_SETTINGS) {
             SettingsTabContent(
+                vpsUrl = vpsUrl,
+                adminSecret = adminSecret,
+                secretVisible = secretVisible,
+                fcmSupported = fcmSupported,
+                fcmEnabled = fcmEnabled,
+                fcmDetail = fcmDetail,
+                wsEnabled = wsEnabled,
+                wsWifiOnly = wsWifiOnly,
+                connDetail = connDetail,
+                btEnabled = btEnabled,
+                btDetail = btDetail,
                 instantPopupUnlocked = instantPopupUnlocked,
                 hasOverlayPerm = hasOverlayPerm,
                 autoBiometricLocked = autoBiometricLocked,
@@ -522,6 +572,127 @@ private fun MainScreen(
                 hideVpsUrl = hideVpsUrl,
                 deviceName = deviceName,
                 defaultDeviceName = defaultDeviceName,
+                onVpsUrlChange = { vpsUrl = it },
+                onAdminSecretChange = { adminSecret = it },
+                onToggleSecretVisible = { secretVisible = !secretVisible },
+                onSaveVpsConfig = {
+                    val trimmedUrl = vpsUrl.trim().trimEnd('/')
+                    if (!trimmedUrl.startsWith("https://") && !trimmedUrl.startsWith("http://")) {
+                        scope.launch { snackbar.showSnackbar(context.getString(R.string.msg_url_must_start_https)) }
+                    } else {
+                        store.saveConfig(trimmedUrl, adminSecret)
+                        vpsUrl = trimmedUrl
+                        if (wsEnabled && connStatus != ConnectionStatus.STOPPED) {
+                            onReconnectService()
+                        }
+                        scope.launch {
+                            if (fcmEnabled && fcmSupported) {
+                                FcmRegistrar.syncRegistration(context, store, relayClient)
+                            }
+                            httpPingMs = relayClient.pingRelay(trimmedUrl, adminSecret).getOrNull()
+                            snackbar.showSnackbar(context.getString(R.string.msg_vps_saved))
+                        }
+                    }
+                },
+                onToggleFcm = { enable ->
+                    if (enable && (vpsUrl.isBlank() || adminSecret.isBlank())) {
+                        scope.launch { snackbar.showSnackbar(context.getString(R.string.msg_save_vps_first)) }
+                    } else {
+                        if (enable) store.saveConfig(vpsUrl, adminSecret)
+                        fcmEnabled = enable
+                        store.setFcmEnabled(enable)
+                        scope.launch {
+                            if (enable) {
+                                val res = FcmRegistrar.syncRegistration(context, store, relayClient)
+                                if (res.isFailure) {
+                                    snackbar.showSnackbar(
+                                        res.exceptionOrNull()?.message ?: context.getString(R.string.msg_fcm_register_failed)
+                                    )
+                                } else {
+                                    snackbar.showSnackbar(context.getString(R.string.msg_fcm_wake_ready))
+                                }
+                            } else {
+                                FcmRegistrar.unregister(context, store, relayClient)
+                            }
+                        }
+                    }
+                },
+                onSyncFcm = {
+                    scope.launch {
+                        val res = FcmRegistrar.syncRegistration(context, store, relayClient)
+                        snackbar.showSnackbar(
+                            if (res.isSuccess) context.getString(R.string.msg_fcm_registered)
+                            else (res.exceptionOrNull()?.message ?: context.getString(R.string.msg_fcm_sync_failed))
+                        )
+                    }
+                },
+                onImportGoogleServices = {
+                    onPickGoogleServicesJson { rawJson ->
+                        if (rawJson.isNullOrBlank()) return@onPickGoogleServicesJson
+                        val imported = FcmRegistrar.importGoogleServicesJson(context, store, rawJson)
+                        if (imported.isSuccess) {
+                            fcmSupported = FcmRegistrar.isAvailable(context)
+                            scope.launch {
+                                if (fcmEnabled && vpsUrl.isNotBlank() && adminSecret.isNotBlank()) {
+                                    FcmRegistrar.syncRegistration(context, store, relayClient)
+                                }
+                                snackbar.showSnackbar(
+                                    context.getString(R.string.msg_firebase_imported, imported.getOrNull().orEmpty())
+                                )
+                            }
+                        } else {
+                            scope.launch {
+                                snackbar.showSnackbar(
+                                    imported.exceptionOrNull()?.message ?: context.getString(R.string.msg_invalid_google_services)
+                                )
+                            }
+                        }
+                    }
+                },
+                onToggleWs = { enable ->
+                    if (enable && (vpsUrl.isBlank() || adminSecret.isBlank())) {
+                        scope.launch { snackbar.showSnackbar(context.getString(R.string.msg_save_vps_first)) }
+                    } else {
+                        if (enable) store.saveConfig(vpsUrl, adminSecret)
+                        wsEnabled = enable
+                        store.setServiceEnabled(enable)
+                        onSyncService()
+                    }
+                },
+                onToggleWsWifiOnly = { wifiOnly ->
+                    wsWifiOnly = wifiOnly
+                    store.setWsWifiOnlyEnabled(wifiOnly)
+                    onSyncService()
+                },
+                onToggleBt = { enable ->
+                    if (!enable) {
+                        btEnabled = false
+                        store.setBtFallbackEnabled(false)
+                        onSyncService()
+                    } else {
+                        onRequestBtPermission { granted ->
+                            if (granted) {
+                                btEnabled = true
+                                store.setBtFallbackEnabled(true)
+                                onSyncService()
+                            } else {
+                                scope.launch {
+                                    snackbar.showSnackbar(context.getString(R.string.msg_bt_permission_required))
+                                }
+                            }
+                        }
+                    }
+                },
+                onRetryBt = {
+                    onRequestBtPermission { granted ->
+                        if (granted) {
+                            onRetryBt()
+                            scope.launch { snackbar.showSnackbar(context.getString(R.string.msg_bt_restarting)) }
+                        } else {
+                            scope.launch { snackbar.showSnackbar(context.getString(R.string.msg_bt_permission_required)) }
+                        }
+                    }
+                },
                 onDeviceNameChange = { deviceName = it },
                 onSaveDeviceName = {
                     val trimmed = deviceName.trim().take(64)
@@ -582,6 +753,28 @@ private fun MainScreen(
                     .padding(innerPadding)
             )
         } else {
+            val vpsConfigured = vpsUrl.isNotBlank() && adminSecret.isNotBlank()
+            val wsConnected = wsEnabled && connStatus == ConnectionStatus.CONNECTED
+            val fcmReady = fcmEnabled && fcmSupported && fcmDetail.startsWith("Ready")
+            val btListening = btEnabled && btDetail.startsWith("Listening")
+            val anyReady = wsConnected || fcmReady || btListening
+            val isConnecting = wsEnabled && connStatus == ConnectionStatus.CONNECTING
+
+            val relayHostDisplay = when {
+                !vpsConfigured -> stringResource(R.string.home_relay_not_set)
+                hideVpsUrl -> stringResource(R.string.home_relay_hidden)
+                else -> extractSafeHost(vpsUrl).ifBlank { stringResource(R.string.home_relay_not_set) }
+            }
+
+            val pingDisplay = when {
+                !vpsConfigured -> "—"
+                wsConnected && wsPingMs != null ->
+                    if (directRelayActive) "${wsPingMs} ms • WS Direct" else "${wsPingMs} ms • WS"
+                pingBusy -> stringResource(R.string.home_ping_measuring)
+                httpPingMs != null -> "${httpPingMs} ms • HTTPS"
+                else -> "—"
+            }
+
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
@@ -597,13 +790,17 @@ private fun MainScreen(
                     ElevatedCard(
                         modifier = Modifier.fillMaxWidth(),
                         colors = CardDefaults.elevatedCardColors(
-                            containerColor = MaterialTheme.colorScheme.secondaryContainer
+                            containerColor = when {
+                                anyReady -> MaterialTheme.colorScheme.primaryContainer
+                                isConnecting -> MaterialTheme.colorScheme.secondaryContainer
+                                else -> MaterialTheme.colorScheme.surfaceVariant
+                            }
                         )
                     ) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 20.dp, vertical = 16.dp),
+                                .padding(20.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Row(
@@ -611,219 +808,80 @@ private fun MainScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = stringResource(R.string.fcm_title),
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer
-                                    )
-                                    Text(
-                                        text = if (!fcmSupported) {
-                                            stringResource(R.string.fcm_subtitle_missing)
-                                        } else if (fcmEnabled) {
-                                            fcmDetail
-                                        } else {
-                                            stringResource(R.string.fcm_subtitle_off)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = when {
+                                            anyReady -> Icons.Filled.CheckCircle
+                                            isConnecting -> Icons.Filled.Sync
+                                            !vpsConfigured -> Icons.Filled.Warning
+                                            else -> Icons.Filled.CloudOff
                                         },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                        contentDescription = null,
+                                        modifier = Modifier.size(30.dp)
                                     )
-                                }
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    if (fcmSupported && fcmEnabled) {
-                                        IconButton(onClick = {
-                                            scope.launch {
-                                                val res = FcmRegistrar.syncRegistration(context, store, relayClient)
-                                                snackbar.showSnackbar(
-                                                    if (res.isSuccess) context.getString(R.string.msg_fcm_registered)
-                                                    else (res.exceptionOrNull()?.message ?: context.getString(R.string.msg_fcm_sync_failed))
-                                                )
-                                            }
-                                        }) {
-                                            Icon(
-                                                Icons.Filled.Refresh,
-                                                contentDescription = stringResource(R.string.action_reregister_fcm),
-                                                tint = MaterialTheme.colorScheme.onSecondaryContainer
-                                            )
-                                        }
-                                    }
-                                    Switch(
-                                        checked = fcmEnabled,
-                                        enabled = fcmSupported,
-                                        onCheckedChange = { enable ->
-                                            if (enable && (vpsUrl.isBlank() || adminSecret.isBlank())) {
-                                                scope.launch { snackbar.showSnackbar(context.getString(R.string.msg_save_vps_first)) }
-                                                return@Switch
-                                            }
-                                            if (enable) store.saveConfig(vpsUrl, adminSecret)
-                                            fcmEnabled = enable
-                                            store.setFcmEnabled(enable)
-                                            scope.launch {
-                                                if (enable) {
-                                                    val res = FcmRegistrar.syncRegistration(context, store, relayClient)
-                                                    if (res.isFailure) {
-                                                        snackbar.showSnackbar(
-                                                            res.exceptionOrNull()?.message ?: context.getString(R.string.msg_fcm_register_failed)
-                                                        )
-                                                    } else {
-                                                        snackbar.showSnackbar(context.getString(R.string.msg_fcm_wake_ready))
-                                                    }
-                                                } else {
-                                                    FcmRegistrar.unregister(context, store, relayClient)
-                                                }
-                                            }
-                                        }
-                                    )
-                                }
-                            }
-
-                            OutlinedButton(
-                                onClick = {
-                                    onPickGoogleServicesJson { rawJson ->
-                                        if (rawJson.isNullOrBlank()) return@onPickGoogleServicesJson
-                                        val imported = FcmRegistrar.importGoogleServicesJson(context, store, rawJson)
-                                        if (imported.isSuccess) {
-                                            fcmSupported = FcmRegistrar.isAvailable(context)
-                                            scope.launch {
-                                                if (fcmEnabled && vpsUrl.isNotBlank() && adminSecret.isNotBlank()) {
-                                                    FcmRegistrar.syncRegistration(context, store, relayClient)
-                                                }
-                                                snackbar.showSnackbar(
-                                                    context.getString(R.string.msg_firebase_imported, imported.getOrNull().orEmpty())
-                                                )
-                                            }
-                                        } else {
-                                            scope.launch {
-                                                snackbar.showSnackbar(
-                                                    imported.exceptionOrNull()?.message ?: context.getString(R.string.msg_invalid_google_services)
-                                                )
-                                            }
-                                        }
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.size(8.dp))
-                                Text(
-                                    stringResource(
-                                        if (fcmSupported) R.string.fcm_replace_json else R.string.fcm_import_json
-                                    )
-                                )
-                            }
-
-                            HorizontalDivider(color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.15f))
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = stringResource(R.string.ws_title),
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer
-                                    )
-                                    Text(
-                                        text = if (wsEnabled) connDetail else stringResource(R.string.status_off),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer
-                                    )
-                                }
-                                Switch(
-                                    checked = wsEnabled,
-                                    onCheckedChange = { enable ->
-                                        if (enable && (vpsUrl.isBlank() || adminSecret.isBlank())) {
-                                            scope.launch { snackbar.showSnackbar(context.getString(R.string.msg_save_vps_first)) }
-                                        } else {
-                                            if (enable) store.saveConfig(vpsUrl, adminSecret)
-                                            wsEnabled = enable
-                                            store.setServiceEnabled(enable)
-                                            onSyncService()
-                                        }
-                                    }
-                                )
-                            }
-
-                            HorizontalDivider(color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.15f))
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Icon(
-                                            Icons.Filled.Bluetooth,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(18.dp),
-                                            tint = MaterialTheme.colorScheme.onSecondaryContainer
+                                    Column {
+                                        Text(
+                                            text = when {
+                                                anyReady -> stringResource(R.string.home_status_ready)
+                                                isConnecting -> stringResource(R.string.home_status_connecting)
+                                                !vpsConfigured -> stringResource(R.string.home_status_unconfigured)
+                                                else -> stringResource(R.string.home_status_idle)
+                                            },
+                                            style = MaterialTheme.typography.titleLarge,
+                                            fontWeight = FontWeight.SemiBold
                                         )
                                         Text(
-                                            text = stringResource(R.string.bt_title),
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                                            text = when {
+                                                wsConnected && directRelayActive -> stringResource(R.string.home_subtitle_ws_direct)
+                                                wsConnected -> stringResource(R.string.home_subtitle_ws)
+                                                fcmReady -> stringResource(R.string.home_subtitle_fcm)
+                                                btListening -> stringResource(R.string.home_subtitle_bt)
+                                                !vpsConfigured -> stringResource(R.string.home_subtitle_setup)
+                                                else -> stringResource(R.string.home_subtitle_idle)
+                                            },
+                                            style = MaterialTheme.typography.bodySmall
                                         )
                                     }
-                                    Text(
-                                        text = if (btEnabled) btDetail else stringResource(R.string.bt_subtitle_off),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer
-                                    )
                                 }
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    if (btEnabled) {
-                                        IconButton(onClick = {
-                                            onRequestBtPermission { granted ->
-                                                if (granted) {
-                                                    onRetryBt()
-                                                    scope.launch {
-                                                        snackbar.showSnackbar(context.getString(R.string.msg_bt_restarting))
-                                                    }
-                                                } else {
-                                                    scope.launch {
-                                                        snackbar.showSnackbar(context.getString(R.string.msg_bt_permission_required))
-                                                    }
-                                                }
-                                            }
-                                        }) {
-                                            Icon(
-                                                Icons.Filled.Refresh,
-                                                contentDescription = stringResource(R.string.action_retry_bt),
-                                                tint = MaterialTheme.colorScheme.onSecondaryContainer
-                                            )
-                                        }
+                                if (vpsConfigured) {
+                                    IconButton(onClick = { triggerPing() }) {
+                                        Icon(
+                                            Icons.Filled.Refresh,
+                                            contentDescription = stringResource(R.string.action_ping_relay)
+                                        )
                                     }
-                                    Switch(
-                                        checked = btEnabled,
-                                        onCheckedChange = { enable ->
-                                            if (!enable) {
-                                                btEnabled = false
-                                                store.setBtFallbackEnabled(false)
-                                                onSyncService()
-                                            } else {
-                                                onRequestBtPermission { granted ->
-                                                    if (granted) {
-                                                        btEnabled = true
-                                                        store.setBtFallbackEnabled(true)
-                                                        onSyncService()
-                                                    } else {
-                                                        scope.launch {
-                                                            snackbar.showSnackbar(context.getString(R.string.msg_bt_permission_required))
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    )
+                                }
+                            }
+
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.14f)
+                            )
+
+                            HomeMetricRow(
+                                label = stringResource(R.string.home_label_relay),
+                                value = relayHostDisplay
+                            )
+                            HomeMetricRow(
+                                label = stringResource(R.string.home_label_ping),
+                                value = pingDisplay
+                            )
+                            if (lastUnlockPerf != null) {
+                                HomeMetricRow(
+                                    label = stringResource(R.string.home_label_last_unlock),
+                                    value = lastUnlockPerf!!
+                                )
+                            }
+
+                            if (!vpsConfigured || (!wsEnabled && !fcmEnabled && !btEnabled)) {
+                                OutlinedButton(
+                                    onClick = { selectedTab = TAB_SETTINGS },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(stringResource(R.string.action_open_settings))
                                 }
                             }
                         }
@@ -836,81 +894,41 @@ private fun MainScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text(
-                                text = stringResource(R.string.vps_title),
+                                text = stringResource(R.string.home_channels_title),
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold
                             )
-                            OutlinedTextField(
-                                value = vpsUrl,
-                                onValueChange = { vpsUrl = it },
-                                label = { Text(stringResource(R.string.vps_url_label)) },
-                                placeholder = { Text(stringResource(R.string.vps_url_placeholder)) },
-                                singleLine = true,
-                                visualTransformation = if (hideVpsUrl) {
-                                    PasswordVisualTransformation()
-                                } else {
-                                    VisualTransformation.None
+                            HomeChannelStatusRow(
+                                name = stringResource(R.string.ws_title),
+                                status = when {
+                                    !wsEnabled -> stringResource(R.string.status_off)
+                                    wsConnected && directRelayActive -> "$connDetail • Direct"
+                                    else -> connDetail
                                 },
-                                trailingIcon = {
-                                    IconButton(onClick = {
-                                        val next = !hideVpsUrl
-                                        hideVpsUrl = next
-                                        store.setHideVpsUrlEnabled(next)
-                                    }) {
-                                        Icon(
-                                            imageVector = if (hideVpsUrl) Icons.Filled.Visibility else Icons.Filled.VisibilityOff,
-                                            contentDescription = stringResource(R.string.action_toggle_vps_url)
-                                        )
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth()
+                                active = wsConnected,
+                                warning = wsEnabled && !wsConnected
                             )
-                            OutlinedTextField(
-                                value = adminSecret,
-                                onValueChange = { adminSecret = it },
-                                label = { Text(stringResource(R.string.vps_secret_label)) },
-                                singleLine = true,
-                                visualTransformation = if (secretVisible) {
-                                    VisualTransformation.None
-                                } else {
-                                    PasswordVisualTransformation()
+                            HorizontalDivider()
+                            HomeChannelStatusRow(
+                                name = stringResource(R.string.fcm_title_short),
+                                status = when {
+                                    !fcmEnabled -> stringResource(R.string.status_off)
+                                    !fcmSupported -> stringResource(R.string.fcm_subtitle_missing)
+                                    else -> fcmDetail
                                 },
-                                trailingIcon = {
-                                    IconButton(onClick = { secretVisible = !secretVisible }) {
-                                        Icon(
-                                            imageVector = if (secretVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                                            contentDescription = stringResource(R.string.action_toggle_secret)
-                                        )
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth()
+                                active = fcmReady,
+                                warning = fcmEnabled && !fcmReady
                             )
-                            Button(
-                                onClick = {
-                                    val trimmedUrl = vpsUrl.trim().trimEnd('/')
-                                    if (!trimmedUrl.startsWith("https://") && !trimmedUrl.startsWith("http://")) {
-                                        scope.launch { snackbar.showSnackbar(context.getString(R.string.msg_url_must_start_https)) }
-                                        return@Button
-                                    }
-                                    store.saveConfig(trimmedUrl, adminSecret)
-                                    vpsUrl = trimmedUrl
-                                    if (wsEnabled && connStatus != ConnectionStatus.STOPPED) {
-                                        onReconnectService()
-                                    }
-                                    scope.launch {
-                                        if (fcmEnabled && fcmSupported) {
-                                            FcmRegistrar.syncRegistration(context, store, relayClient)
-                                        }
-                                        snackbar.showSnackbar(context.getString(R.string.msg_vps_saved))
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(stringResource(R.string.action_save))
-                            }
+                            HorizontalDivider()
+                            HomeChannelStatusRow(
+                                name = stringResource(R.string.bt_title_short),
+                                status = if (btEnabled) btDetail else stringResource(R.string.status_off),
+                                active = btListening,
+                                warning = btEnabled && !btListening
+                            )
                         }
                     }
                 }
@@ -1009,8 +1027,89 @@ private fun MainScreen(
     }
 }
 
+private fun extractSafeHost(vpsUrl: String): String {
+    val trimmed = vpsUrl.trim()
+    if (trimmed.isBlank()) return ""
+    return runCatching { Uri.parse(trimmed).host.orEmpty() }.getOrDefault("")
+}
+
+@Composable
+private fun HomeMetricRow(
+    label: String,
+    value: String
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun HomeChannelStatusRow(
+    name: String,
+    status: String,
+    active: Boolean,
+    warning: Boolean
+) {
+    val dotColor = when {
+        active -> Color(0xFF2E7D32)
+        warning -> Color(0xFFED6C02)
+        else -> MaterialTheme.colorScheme.outline
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(10.dp)
+                .clip(CircleShape)
+                .background(dotColor)
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = name,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                text = status,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
 @Composable
 private fun SettingsTabContent(
+    vpsUrl: String,
+    adminSecret: String,
+    secretVisible: Boolean,
+    fcmSupported: Boolean,
+    fcmEnabled: Boolean,
+    fcmDetail: String,
+    wsEnabled: Boolean,
+    wsWifiOnly: Boolean,
+    connDetail: String,
+    btEnabled: Boolean,
+    btDetail: String,
     instantPopupUnlocked: Boolean,
     hasOverlayPerm: Boolean,
     autoBiometricLocked: Boolean,
@@ -1018,6 +1117,17 @@ private fun SettingsTabContent(
     hideVpsUrl: Boolean,
     deviceName: String,
     defaultDeviceName: String,
+    onVpsUrlChange: (String) -> Unit,
+    onAdminSecretChange: (String) -> Unit,
+    onToggleSecretVisible: () -> Unit,
+    onSaveVpsConfig: () -> Unit,
+    onToggleFcm: (Boolean) -> Unit,
+    onSyncFcm: () -> Unit,
+    onImportGoogleServices: () -> Unit,
+    onToggleWs: (Boolean) -> Unit,
+    onToggleWsWifiOnly: (Boolean) -> Unit,
+    onToggleBt: (Boolean) -> Unit,
+    onRetryBt: () -> Unit,
     onDeviceNameChange: (String) -> Unit,
     onSaveDeviceName: () -> Unit,
     onToggleInstantPopupUnlocked: (Boolean) -> Unit,
@@ -1031,6 +1141,239 @@ private fun SettingsTabContent(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        item {
+            OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.settings_transports_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.fcm_title),
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = if (!fcmSupported) {
+                                    stringResource(R.string.fcm_subtitle_missing)
+                                } else if (fcmEnabled) {
+                                    fcmDetail
+                                } else {
+                                    stringResource(R.string.fcm_subtitle_off)
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (fcmSupported && fcmEnabled) {
+                                IconButton(onClick = onSyncFcm) {
+                                    Icon(
+                                        Icons.Filled.Refresh,
+                                        contentDescription = stringResource(R.string.action_reregister_fcm)
+                                    )
+                                }
+                            }
+                            Switch(
+                                checked = fcmEnabled,
+                                enabled = fcmSupported,
+                                onCheckedChange = onToggleFcm
+                            )
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = onImportGoogleServices,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.size(8.dp))
+                        Text(
+                            stringResource(
+                                if (fcmSupported) R.string.fcm_replace_json else R.string.fcm_import_json
+                            )
+                        )
+                    }
+
+                    HorizontalDivider()
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.ws_title),
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = if (wsEnabled) connDetail else stringResource(R.string.status_off),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = wsEnabled,
+                            onCheckedChange = onToggleWs
+                        )
+                    }
+
+                    if (wsEnabled) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.ws_wifi_only_title),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = stringResource(
+                                        if (wsWifiOnly) R.string.ws_wifi_only_on else R.string.ws_wifi_only_off
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = wsWifiOnly,
+                                onCheckedChange = onToggleWsWifiOnly
+                            )
+                        }
+                    }
+
+                    HorizontalDivider()
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    Icons.Filled.Bluetooth,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = stringResource(R.string.bt_title),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                            Text(
+                                text = if (btEnabled) btDetail else stringResource(R.string.bt_subtitle_off),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (btEnabled) {
+                                IconButton(onClick = onRetryBt) {
+                                    Icon(
+                                        Icons.Filled.Refresh,
+                                        contentDescription = stringResource(R.string.action_retry_bt)
+                                    )
+                                }
+                            }
+                            Switch(
+                                checked = btEnabled,
+                                onCheckedChange = onToggleBt
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.vps_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    OutlinedTextField(
+                        value = vpsUrl,
+                        onValueChange = onVpsUrlChange,
+                        label = { Text(stringResource(R.string.vps_url_label)) },
+                        placeholder = { Text(stringResource(R.string.vps_url_placeholder)) },
+                        singleLine = true,
+                        visualTransformation = if (hideVpsUrl) {
+                            PasswordVisualTransformation()
+                        } else {
+                            VisualTransformation.None
+                        },
+                        trailingIcon = {
+                            IconButton(onClick = { onToggleHideVpsUrl(!hideVpsUrl) }) {
+                                Icon(
+                                    imageVector = if (hideVpsUrl) Icons.Filled.Visibility else Icons.Filled.VisibilityOff,
+                                    contentDescription = stringResource(R.string.action_toggle_vps_url)
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = adminSecret,
+                        onValueChange = onAdminSecretChange,
+                        label = { Text(stringResource(R.string.vps_secret_label)) },
+                        singleLine = true,
+                        visualTransformation = if (secretVisible) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            IconButton(onClick = onToggleSecretVisible) {
+                                Icon(
+                                    imageVector = if (secretVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                    contentDescription = stringResource(R.string.action_toggle_secret)
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        onClick = onSaveVpsConfig,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(stringResource(R.string.action_save))
+                    }
+                }
+            }
+        }
+
         item {
             OutlinedCard(modifier = Modifier.fillMaxWidth()) {
                 Column(

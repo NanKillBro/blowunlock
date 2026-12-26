@@ -15,6 +15,7 @@ Commands:
   android-image       Build the Android SDK + Gradle builder Docker image
   android-test        Run Kotlin protocol-core JVM unit & crypto tests in Docker
   android-apk         Build debug Android APK in Docker (uses google-services.json if present)
+  android-apk-release Build R8-minified signed release APK (uses BLOWUNLOCK_KEYSTORE_DIR or ~/.local/share/blowunlock-keys)
   android-apk-generic Build generic shareable APK without baking in local google-services.json
   crypto-interop      Verify C++ pcbu-desktop CryptUtils <-> Kotlin protocol-core byte compatibility
 EOF
@@ -49,6 +50,24 @@ case "$cmd" in
       -v blowunlock-android-keys:/root/.android \
       -w /workspace/android \
       "$IMAGE_ANDROID" gradle :app:assembleDebug
+    ;;
+  android-apk-release)
+    USER_HOME="$HOME"
+    if [ -n "${SUDO_USER:-}" ]; then
+      USER_HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
+    fi
+    KEY_DIR="${BLOWUNLOCK_KEYSTORE_DIR:-$USER_HOME/.local/share/blowunlock-keys}"
+    if [ ! -f "$KEY_DIR/keystore.properties" ]; then
+      echo "Missing $KEY_DIR/keystore.properties (set BLOWUNLOCK_KEYSTORE_DIR if stored elsewhere)" >&2
+      exit 1
+    fi
+    docker run --rm \
+      -v "$ROOT_DIR:/workspace" \
+      -v blowunlock-gradle-cache:/root/.gradle \
+      -v "$KEY_DIR:/keys:ro" \
+      -e BLOWUNLOCK_KEYSTORE_PROPS=/keys/keystore.properties \
+      -w /workspace/android \
+      "$IMAGE_ANDROID" gradle :app:assembleRelease
     ;;
   android-apk-generic)
     docker run --rm \

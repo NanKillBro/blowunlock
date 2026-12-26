@@ -1,6 +1,7 @@
 package dev.blowunlock.app.service
 
 import android.content.Context
+import android.os.SystemClock
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.messaging.FirebaseMessaging
@@ -209,6 +210,7 @@ class BlowUnlockMessagingService : FirebaseMessagingService() {
     }
 
     override fun onMessageReceived(message: RemoteMessage) {
+        val wakeStartMs = SystemClock.elapsedRealtime()
         EventLogStore.init(applicationContext)
         val data = message.data
         val type = data["type"].orEmpty()
@@ -224,7 +226,7 @@ class BlowUnlockMessagingService : FirebaseMessagingService() {
             if (ageMs > STALE_FCM_WAKE_MAX_AGE_MS) {
                 EventLogStore.log(
                     "FCM",
-                    "Ignored stale unlock wake (sid=${sessionId.take(8)}..., age=${ageMs / 1000}s)"
+                    "Ignored stale unlock wake (age=${ageMs / 1000}s)"
                 )
                 return
             }
@@ -236,10 +238,10 @@ class BlowUnlockMessagingService : FirebaseMessagingService() {
             EventLogStore.log("FCM", "Ignored wake: VPS URL not configured")
             return
         }
-        val relayUrl = data["relayUrl"]?.takeIf { it.isNotBlank() }
-            ?: RelaySessionClient.deriveRelayUrl(vpsUrl)
+        // Always derive relayUrl from the locally configured VPS URL (never trust relayUrl from FCM data).
+        val relayUrl = RelaySessionClient.deriveRelayUrl(vpsUrl)
 
-        EventLogStore.log("FCM", "High-priority unlock wake received (sid=${sessionId.take(8)}...)")
+        EventLogStore.log("FCM", "High-priority unlock wake received")
         val wake = WakeMessage(
             type = type,
             sessionId = sessionId,
@@ -250,14 +252,27 @@ class BlowUnlockMessagingService : FirebaseMessagingService() {
         // Run synchronously on Firebase's background worker thread while holding a bounded
         // PARTIAL_WAKE_LOCK so the kernel cannot suspend the CPU mid-handshake when unplugged.
         UnlockPromptLauncher.withPartialWakeLock(applicationContext, "blowunlock:fcm_wake", 10_000L) {
+            // Overlap StrongBox Cipher init & encryptionKey TEE decrypt with the /relay network handshake.
+            val prewarmed = UnlockPromptLauncher.prewarmSinglePc(store)
             runBlocking {
                 try {
                     val session = sessionClient.openUnlockSession(wake) { deviceId ->
-                        val pc = store.findByDeviceId(deviceId) ?: return@openUnlockSession null
-                        store.decryptEncryptionKey(pc)
+                        if (prewarmed != null && prewarmed.deviceId == deviceId) {
+                            prewarmed.encryptionKey.await()
+                        } else {
+                            val pc = store.findByDeviceId(deviceId) ?: return@openUnlockSession null
+                            store.decryptEncryptionKey(pc)
+                        }
                     }
-                    UnlockPromptLauncher.present(applicationContext, store, session)
+                    UnlockPromptLauncher.present(
+                        context = applicationContext,
+                        store = store,
+                        session = session,
+                        prewarmed = prewarmed,
+                        wakeStartElapsedMs = wakeStartMs
+                    )
                 } catch (e: Exception) {
+                    prewarmed?.cancelUnused()
                     EventLogStore.log("FCM", "Unlock session failed: ${e.message ?: e.javaClass.simpleName}")
                 }
             }

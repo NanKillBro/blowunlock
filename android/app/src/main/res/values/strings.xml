@@ -22,6 +22,8 @@
     <string name="action_verify">Verify</string>
     <string name="action_reregister_fcm">Re-register FCM</string>
     <string name="action_retry_bt">Retry Bluetooth listener</string>
+    <string name="action_ping_relay">Ping relay</string>
+    <string name="action_open_settings">Open Settings</string>
     <string name="action_toggle_vps_url">Toggle VPS URL visibility</string>
     <string name="action_toggle_secret">Toggle secret visibility</string>
     <string name="action_unpair_pc">Unpair PC</string>
@@ -48,17 +50,42 @@
     <string name="msg_paired">Paired %1$s (%2$s)</string>
     <string name="msg_pairing_failed">Pairing failed</string>
 
-    <!-- Home Cards -->
+    <!-- Home Dashboard -->
+    <string name="home_status_ready">Ready</string>
+    <string name="home_status_connecting">Connecting…</string>
+    <string name="home_status_unconfigured">Setup required</string>
+    <string name="home_status_idle">Idle</string>
+    <string name="home_subtitle_ws_direct">Direct 0-RTT WebSocket relay active</string>
+    <string name="home_subtitle_ws">Persistent WebSocket relay active</string>
+    <string name="home_subtitle_fcm">Listening via FCM push wake</string>
+    <string name="home_subtitle_bt">Offline Bluetooth fallback ready</string>
+    <string name="home_subtitle_setup">Configure your VPS relay in Settings</string>
+    <string name="home_subtitle_idle">Enable a wake channel in Settings</string>
+    <string name="home_label_relay">Relay</string>
+    <string name="home_label_ping">Ping</string>
+    <string name="home_label_last_unlock">Last prompt</string>
+    <string name="home_relay_not_set">Not configured</string>
+    <string name="home_relay_hidden">Hidden</string>
+    <string name="home_ping_measuring">Measuring…</string>
+    <string name="home_channels_title">Active Channels</string>
+    <string name="settings_transports_title">Wake &amp; Transports</string>
+
+    <!-- Transport Cards -->
     <string name="fcm_title">FCM Push Wake (Low Battery)</string>
+    <string name="fcm_title_short">FCM Push Wake</string>
     <string name="fcm_subtitle_missing">Import your google-services.json below to enable</string>
     <string name="fcm_subtitle_off">Off — enable to wake without persistent 4G socket</string>
     <string name="fcm_import_json">Import google-services.json</string>
     <string name="fcm_replace_json">Replace google-services.json</string>
 
     <string name="ws_title">Persistent WebSocket</string>
+    <string name="ws_wifi_only_title">Wi-Fi only</string>
+    <string name="ws_wifi_only_on">Fast direct relay on Wi-Fi; uses FCM on mobile data</string>
+    <string name="ws_wifi_only_off">Stays connected on both Wi-Fi and mobile data</string>
     <string name="status_off">Off</string>
 
     <string name="bt_title">Bluetooth Fallback (Offline)</string>
+    <string name="bt_title_short">Bluetooth Fallback</string>
     <string name="bt_subtitle_off">Off — passive Secure RFCOMM when BT is on</string>
 
     <string name="prompt_settings_title">Unlock Prompt Behavior</string>
@@ -76,7 +103,7 @@
 
     <string name="privacy_settings_title">Privacy</string>
     <string name="settings_hide_vps_url_title">Hide VPS URL</string>
-    <string name="settings_hide_vps_url_on">On — masks your VPS URL on the Home screen</string>
+    <string name="settings_hide_vps_url_on">On — masks your VPS URL and hides relay host on Home</string>
     <string name="settings_hide_vps_url_off">Off — displays your VPS URL in plain text</string>
 
     <string name="device_identity_title">Device Identity</string>

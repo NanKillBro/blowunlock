@@ -3,6 +3,7 @@ package relay
 import (
 	"crypto/sha3"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,12 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+const (
+	DefaultWSDirectAckTimeout = 500 * time.Millisecond
+	MaxPhoneWSReadBytes       = 64 * 1024
+	MaxDirectSessionsPerPhone = 16
+)
+
 var hex64Re = regexp.MustCompile(`^[0-9A-F]{64}$`)
 
 type WakePayload struct {
@@ -25,10 +32,35 @@ type WakePayload struct {
 	SessionID string `json:"sessionId"`
 	RelayURL  string `json:"relayUrl"`
 	JoinToken string `json:"joinToken"`
+	Direct    bool   `json:"direct,omitempty"`
+}
+
+type phoneWSInbound struct {
+	Type      string `json:"type"`
+	SessionID string `json:"sessionId"`
+	JoinToken string `json:"joinToken"`
+	DataB64   string `json:"dataB64"`
+}
+
+type phoneWSRelayFrame struct {
+	Type      string `json:"type"`
+	SessionID string `json:"sessionId"`
+	DataB64   string `json:"dataB64"`
+}
+
+type phoneWSRelayClose struct {
+	Type      string `json:"type"`
+	SessionID string `json:"sessionId"`
+	Code      int    `json:"code"`
+	Reason    string `json:"reason,omitempty"`
 }
 
 type WakeDispatcher interface {
 	Wake(phoneID string, payload WakePayload) error
+}
+
+type AsyncUnlockWaker interface {
+	WakeAsync(phoneID string, payload WakePayload, onFail func(code int, reason string)) error
 }
 
 var ErrPhoneOffline = errors.New("phone not connected")
@@ -37,12 +69,83 @@ type WSWakeHub struct {
 	mu           sync.RWMutex
 	phones       map[string]*phoneWakeConn
 	pingInterval time.Duration
+	sessions     *SessionHub
+	ackTimeout   time.Duration
+}
+
+type pendingAck struct {
+	token string
+	ch    chan struct{}
 }
 
 type phoneWakeConn struct {
-	conn *websocket.Conn
-	mu   sync.Mutex
-	done chan struct{}
+	conn        *websocket.Conn
+	directRelay bool
+	writeMu     sync.Mutex
+	done        chan struct{}
+	closeOnce   sync.Once
+
+	stateMu     sync.Mutex
+	pendingAcks map[string]pendingAck
+	sessions    map[string]*Session
+}
+
+func (p *phoneWakeConn) signalDone() {
+	p.closeOnce.Do(func() {
+		close(p.done)
+	})
+}
+
+func (p *phoneWakeConn) writeText(data []byte) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	_ = p.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	return p.conn.WriteMessage(websocket.TextMessage, data)
+}
+
+func (p *phoneWakeConn) claimAckTimeout(sid string) bool {
+	p.stateMu.Lock()
+	_, stillPending := p.pendingAcks[sid]
+	if stillPending {
+		delete(p.pendingAcks, sid)
+	}
+	p.stateMu.Unlock()
+	return stillPending
+}
+
+type directPhonePeer struct {
+	conn      *phoneWakeConn
+	sessionID string
+	closed    bool // protected by conn.stateMu
+}
+
+func (d *directPhonePeer) writeBinary(data []byte) error {
+	msg, err := json.Marshal(phoneWSRelayFrame{
+		Type:      "relay_frame",
+		SessionID: d.sessionID,
+		DataB64:   base64.StdEncoding.EncodeToString(data),
+	})
+	if err != nil {
+		return err
+	}
+	return d.conn.writeText(msg)
+}
+
+func (d *directPhonePeer) closeWithCode(code int, reason string) {
+	d.conn.stateMu.Lock()
+	d.closed = true
+	delete(d.conn.sessions, d.sessionID)
+	d.conn.stateMu.Unlock()
+
+	msg, err := json.Marshal(phoneWSRelayClose{
+		Type:      "relay_close",
+		SessionID: d.sessionID,
+		Code:      code,
+		Reason:    reason,
+	})
+	if err == nil {
+		_ = d.conn.writeText(msg)
+	}
 }
 
 func NewWSWakeHub(pingInterval time.Duration) *WSWakeHub {
@@ -52,27 +155,71 @@ func NewWSWakeHub(pingInterval time.Duration) *WSWakeHub {
 	return &WSWakeHub{
 		phones:       make(map[string]*phoneWakeConn),
 		pingInterval: pingInterval,
+		ackTimeout:   DefaultWSDirectAckTimeout,
+	}
+}
+
+func (w *WSWakeHub) SetSessionHub(sessions *SessionHub) {
+	w.sessions = sessions
+}
+
+func (w *WSWakeHub) SetAckTimeout(d time.Duration) {
+	if d > 0 {
+		w.ackTimeout = d
 	}
 }
 
 func (w *WSWakeHub) ServePhone(phoneID string, conn *websocket.Conn) {
-	conn.SetReadLimit(4096)
-	p := &phoneWakeConn{conn: conn, done: make(chan struct{})}
+	w.ServePhoneWithOptions(phoneID, conn, false)
+}
+
+func (w *WSWakeHub) ServePhoneWithOptions(phoneID string, conn *websocket.Conn, directRelay bool) {
+	if directRelay {
+		conn.SetReadLimit(MaxPhoneWSReadBytes)
+	} else {
+		conn.SetReadLimit(4096)
+	}
+	p := &phoneWakeConn{
+		conn:        conn,
+		directRelay: directRelay,
+		done:        make(chan struct{}),
+		pendingAcks: make(map[string]pendingAck),
+		sessions:    make(map[string]*Session),
+	}
 
 	w.mu.Lock()
 	if old, ok := w.phones[phoneID]; ok {
-		close(old.done)
+		old.signalDone()
 		_ = old.conn.Close()
 	}
 	w.phones[phoneID] = p
 	w.mu.Unlock()
 
 	defer func() {
+		p.signalDone()
 		w.mu.Lock()
 		if cur, ok := w.phones[phoneID]; ok && cur == p {
 			delete(w.phones, phoneID)
 		}
 		w.mu.Unlock()
+
+		// Clean up all multiplexed sessions attached to this connection.
+		p.stateMu.Lock()
+		active := make([]*Session, 0, len(p.sessions))
+		for sid, sess := range p.sessions {
+			active = append(active, sess)
+			delete(p.sessions, sid)
+		}
+		for sid := range p.pendingAcks {
+			delete(p.pendingAcks, sid)
+		}
+		p.stateMu.Unlock()
+
+		if w.sessions != nil {
+			for _, sess := range active {
+				w.sessions.CloseFromDirectPhone(sess)
+			}
+		}
 		_ = conn.Close()
 	}()
 
@@ -87,10 +234,10 @@ func (w *WSWakeHub) ServePhone(phoneID string, conn *websocket.Conn) {
 		for {
 			select {
 			case <-ticker.C:
-				p.mu.Lock()
+				p.writeMu.Lock()
 				_ = p.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 				err := p.conn.WriteMessage(websocket.PingMessage, nil)
-				p.mu.Unlock()
+				p.writeMu.Unlock()
 				if err != nil {
 					_ = conn.Close()
 					return
@@ -106,14 +253,135 @@ func (w *WSWakeHub) ServePhone(phoneID string, conn *websocket.Conn) {
 		if err != nil {
 			return
 		}
-		if msgType == websocket.TextMessage && strings.TrimSpace(string(raw)) == "ping" {
-			p.mu.Lock()
-			_ = p.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			_ = p.conn.WriteMessage(websocket.TextMessage, []byte("pong"))
-			p.mu.Unlock()
+		if msgType != websocket.TextMessage {
+			continue
+		}
+		trimmed := strings.TrimSpace(string(raw))
+		if trimmed == "ping" {
+			if err := p.writeText([]byte("pong")); err != nil {
+				return
+			}
 			_ = conn.SetReadDeadline(time.Now().Add(w.pingInterval*2 + 15*time.Second))
+			continue
+		}
+		if !directRelay || w.sessions == nil || len(trimmed) == 0 || trimmed[0] != '{' {
+			continue
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(w.pingInterval*2 + 15*time.Second))
+		w.handlePhoneControlMessage(p, []byte(trimmed))
+	}
+}
+
+func (w *WSWakeHub) handlePhoneControlMessage(p *phoneWakeConn, raw []byte) {
+	var msg phoneWSInbound
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return
+	}
+
+	switch msg.Type {
+	case "unlock_ack":
+		if msg.SessionID == "" || msg.JoinToken == "" {
+			return
+		}
+		// Atomically claim the pending ACK only if the joinToken matches in constant time.
+		p.stateMu.Lock()
+		pa, ok := p.pendingAcks[msg.SessionID]
+		matched := ok && subtle.ConstantTimeCompare([]byte(msg.JoinToken), []byte(pa.token)) == 1
+		if matched {
+			delete(p.pendingAcks, msg.SessionID)
+		}
+		p.stateMu.Unlock()
+		if !matched {
+			return
+		}
+		close(pa.ch)
+
+		peer := &directPhonePeer{conn: p, sessionID: msg.SessionID}
+		sess, err := w.sessions.AttachDirectPhone(msg.SessionID, msg.JoinToken, peer)
+		if err != nil {
+			return
+		}
+		p.stateMu.Lock()
+		if !peer.closed {
+			p.sessions[msg.SessionID] = sess
+		}
+		p.stateMu.Unlock()
+
+	case "relay_frame":
+		if msg.SessionID == "" || msg.DataB64 == "" {
+			return
+		}
+		p.stateMu.Lock()
+		sess, ok := p.sessions[msg.SessionID]
+		p.stateMu.Unlock()
+		if !ok {
+			return
+		}
+		data, err := base64.StdEncoding.DecodeString(msg.DataB64)
+		if err != nil || len(data) == 0 || len(data) > MaxFrameBytes {
+			return
+		}
+		if err := w.sessions.ForwardFromDirectPhone(sess, data); err != nil {
+			p.stateMu.Lock()
+			delete(p.sessions, msg.SessionID)
+			p.stateMu.Unlock()
+		}
+
+	case "relay_close":
+		if msg.SessionID == "" {
+			return
+		}
+		p.stateMu.Lock()
+		sess, ok := p.sessions[msg.SessionID]
+		delete(p.sessions, msg.SessionID)
+		p.stateMu.Unlock()
+		if ok {
+			w.sessions.CloseFromDirectPhone(sess)
 		}
 	}
+}
+
+func (w *WSWakeHub) GetConn(phoneID string) (*phoneWakeConn, bool) {
+	w.mu.RLock()
+	p, ok := w.phones[phoneID]
+	w.mu.RUnlock()
+	return p, ok
+}
+
+func (w *WSWakeHub) evictConn(phoneID string, target *phoneWakeConn) {
+	target.signalDone()
+	w.mu.Lock()
+	if cur, ok := w.phones[phoneID]; ok && cur == target {
+		delete(w.phones, phoneID)
+	}
+	w.mu.Unlock()
+	_ = target.conn.Close()
+}
+
+func (w *WSWakeHub) WakeDirect(p *phoneWakeConn, payload WakePayload) (<-chan struct{}, error) {
+	directPayload := payload
+	directPayload.Direct = true
+	data, err := json.Marshal(directPayload)
+	if err != nil {
+		return nil, err
+	}
+
+	ackCh := make(chan struct{})
+	p.stateMu.Lock()
+	if len(p.pendingAcks)+len(p.sessions) >= MaxDirectSessionsPerPhone {
+		p.stateMu.Unlock()
+		return nil, errors.New("too many concurrent direct sessions")
+	}
+	p.pendingAcks[payload.SessionID] = pendingAck{token: payload.JoinToken, ch: ackCh}
+	p.stateMu.Unlock()
+
+	if err := p.writeText(data); err != nil {
+		p.claimAckTimeout(payload.SessionID)
+		p.signalDone()
+		_ = p.conn.Close()
+		return nil, ErrPhoneOffline
+	}
+	return ackCh, nil
 }
 
 func (w *WSWakeHub) Wake(phoneID string, payload WakePayload) error {
@@ -127,13 +395,53 @@ func (w *WSWakeHub) Wake(phoneID string, payload WakePayload) error {
 	if err != nil {
 		return err
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	_ = p.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	if err := p.conn.WriteMessage(websocket.TextMessage, data); err != nil {
+	if err := p.writeText(data); err != nil {
+		p.signalDone()
 		_ = p.conn.Close()
 		return ErrPhoneOffline
 	}
+	return nil
+}
+
+func (w *WSWakeHub) WakeAsync(phoneID string, payload WakePayload, onFail func(code int, reason string)) error {
+	conn, ok := w.GetConn(phoneID)
+	if !ok {
+		return ErrPhoneOffline
+	}
+	if !conn.directRelay {
+		return w.Wake(phoneID, payload)
+	}
+	ackCh, err := w.WakeDirect(conn, payload)
+	if err != nil {
+		return err
+	}
+	timeout := w.ackTimeout
+	if timeout <= 0 {
+		timeout = DefaultWSDirectAckTimeout
+	}
+	go func() {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-ackCh:
+			return
+		case <-conn.done:
+			select {
+			case <-ackCh:
+				return
+			default:
+			}
+			conn.claimAckTimeout(payload.SessionID)
+		case <-timer.C:
+			if !conn.claimAckTimeout(payload.SessionID) {
+				return
+			}
+			w.evictConn(phoneID, conn)
+		}
+		if onFail != nil {
+			onFail(CloseCodePeerUnavail, "phone ws ack timeout")
+		}
+	}()
 	return nil
 }
 
@@ -151,15 +459,16 @@ type pairClaim struct {
 }
 
 type Config struct {
-	AdminSecret      string
-	PublicWSURL      string
-	TrustProxy       bool
-	UnlockTTL        time.Duration
-	PhoneJoinTimeout time.Duration
-	PairingTTL       time.Duration
-	PingInterval     time.Duration
-	RatePerMinute    float64
-	RateBurst        float64
+	AdminSecret        string
+	PublicWSURL        string
+	TrustProxy         bool
+	UnlockTTL          time.Duration
+	PhoneJoinTimeout   time.Duration
+	WSDirectAckTimeout time.Duration
+	PairingTTL         time.Duration
+	PingInterval       time.Duration
+	RatePerMinute      float64
+	RateBurst          float64
 }
 
 type Server struct {
@@ -185,6 +494,9 @@ func NewServer(cfg Config, tokens *store.TokenStore) *Server {
 	if cfg.PhoneJoinTimeout <= 0 {
 		cfg.PhoneJoinTimeout = 5 * time.Second
 	}
+	if cfg.WSDirectAckTimeout <= 0 {
+		cfg.WSDirectAckTimeout = DefaultWSDirectAckTimeout
+	}
 	if cfg.PairingTTL <= 0 {
 		cfg.PairingTTL = 120 * time.Second
 	}
@@ -194,11 +506,14 @@ func NewServer(cfg Config, tokens *store.TokenStore) *Server {
 	if cfg.RateBurst <= 0 {
 		cfg.RateBurst = 10
 	}
+	sessions := NewSessionHub()
 	wakeHub := NewWSWakeHub(cfg.PingInterval)
+	wakeHub.SetSessionHub(sessions)
+	wakeHub.SetAckTimeout(cfg.WSDirectAckTimeout)
 	return &Server{
 		cfg:      cfg,
 		tokens:   tokens,
-		sessions: NewSessionHub(),
+		sessions: sessions,
 		wakeHub:  wakeHub,
 		waker:    wakeHub,
 		limiter:  NewRateLimiter(cfg.RatePerMinute, cfg.RateBurst),
@@ -222,7 +537,9 @@ func (s *Server) SetFCM(fcmStore *store.FCMStore, fcm WakeDispatcher) {
 	s.fcmStore = fcmStore
 	if fcm != nil {
 		s.fcmEnabled = true
-		s.waker = NewHybridWakeDispatcher(s.wakeHub, fcm)
+		hybrid := NewHybridWakeDispatcher(s.wakeHub, fcm)
+		hybrid.SetAckTimeout(s.cfg.WSDirectAckTimeout)
+		s.waker = hybrid
 	}
 }
 
@@ -233,6 +550,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /rest/pcbu/cloudUnlock", s.handleCloudUnlock)
 	mux.HandleFunc("GET /relay", s.handleRelayWS)
 	mux.HandleFunc("GET /api/phone/ws", s.handlePhoneWakeWS)
+	mux.HandleFunc("GET /api/phone/ping", s.handlePhonePing)
 	mux.HandleFunc("POST /api/phone/pair/claim", s.handleClaimPairing)
 	mux.HandleFunc("POST /api/phone/tokens/revoke", s.handleRevokeToken)
 	mux.HandleFunc("POST /api/phone/fcm/register", s.handleRegisterFCM)
@@ -241,6 +559,18 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handlePhonePing(w http.ResponseWriter, r *http.Request) {
+	if !s.allowRequest(r, "ping") {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"result": "RATE_LIMITED"})
+		return
+	}
+	if !s.checkAdminAuth(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"result": "UNAUTHORIZED"})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -404,12 +734,20 @@ func (s *Server) handleCloudUnlock(w http.ResponseWriter, r *http.Request) {
 	}
 
 	relayURL := s.relayURLFor(r)
-	err = s.waker.Wake(phoneID, WakePayload{
+	payload := WakePayload{
 		Type:      "unlock_wake",
 		SessionID: sess.ID,
 		RelayURL:  relayURL,
 		JoinToken: sess.PhoneJoinToken,
-	})
+	}
+
+	if asyncWaker, ok := s.waker.(AsyncUnlockWaker); ok {
+		err = asyncWaker.WakeAsync(phoneID, payload, func(code int, reason string) {
+			s.sessions.expire(sess.ID, code, reason)
+		})
+	} else {
+		err = s.waker.Wake(phoneID, payload)
+	}
 	if err != nil {
 		s.sessions.expire(sess.ID, CloseCodePeerUnavail, "phone unreachable")
 		writeJSON(w, http.StatusFailedDependency, map[string]string{"result": "PHONE_UNREACHABLE"})
@@ -525,19 +863,42 @@ func (s *Server) handlePhoneWakeWS(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"result": "INVALID_PHONE_ID"})
 		return
 	}
-	conn, err := s.upgrader.Upgrade(w, r, nil)
+	directRelay := r.URL.Query().Get("direct") == "1"
+	var respHeader http.Header
+	if directRelay {
+		respHeader = http.Header{"X-Direct-Relay": []string{"1"}}
+	}
+	conn, err := s.upgrader.Upgrade(w, r, respHeader)
 	if err != nil {
 		return
 	}
-	s.wakeHub.ServePhone(phoneID, conn)
+	s.wakeHub.ServePhoneWithOptions(phoneID, conn, directRelay)
 }
 
 func (s *Server) handleRelayWS(w http.ResponseWriter, r *http.Request) {
-	conn, err := s.upgrader.Upgrade(w, r, nil)
+	// Optional single-RTT header-based join (headers only — never query params so proxy access logs never record tokens).
+	sid := strings.TrimSpace(r.Header.Get("X-Relay-SID"))
+	token := strings.TrimSpace(r.Header.Get("X-Relay-Token"))
+	role := strings.TrimSpace(r.Header.Get("X-Relay-Role"))
+	version := strings.TrimSpace(r.Header.Get("X-Relay-Version"))
+
+	var preJoin *joinMessage
+	var respHeader http.Header
+	if sid != "" || token != "" || role != "" || version != "" {
+		preJoin = &joinMessage{
+			SID:     sid,
+			Token:   token,
+			Role:    role,
+			Version: version,
+		}
+		respHeader = http.Header{"X-Relay-Joined": []string{"1"}}
+	}
+
+	conn, err := s.upgrader.Upgrade(w, r, respHeader)
 	if err != nil {
 		return
 	}
-	s.sessions.HandleConn(conn)
+	s.sessions.HandleConnWithJoin(conn, preJoin)
 }
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {

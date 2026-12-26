@@ -76,7 +76,14 @@ func NewFCMDispatcherFromJSON(raw []byte, fcmStore *store.FCMStore, apiBase stri
 		apiBase = defaultFCMAPIBase
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 8 * time.Second}
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.MaxIdleConnsPerHost = 4
+		transport.IdleConnTimeout = 120 * time.Second
+		transport.ForceAttemptHTTP2 = true
+		client = &http.Client{
+			Timeout:   8 * time.Second,
+			Transport: transport,
+		}
 	}
 	return &FCMWakeDispatcher{
 		sa:         sa,
@@ -91,12 +98,56 @@ func (f *FCMWakeDispatcher) ProjectID() string {
 	return f.sa.ProjectID
 }
 
+func (f *FCMWakeDispatcher) CanWake(phoneID string) bool {
+	_, ok := f.store.Lookup(phoneID)
+	return ok
+}
+
+// StartTokenRefresher keeps the OAuth2 access token warm in the background so unlock requests
+// never pay an extra round-trip to oauth2.googleapis.com.
+func (f *FCMWakeDispatcher) StartTokenRefresher(ctx context.Context) {
+	go func() {
+		for {
+			refreshCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			_, err := f.getAccessToken(refreshCtx)
+			cancel()
+
+			var wait time.Duration
+			if err != nil {
+				wait = 30 * time.Second
+			} else {
+				f.tokMu.Lock()
+				remaining := time.Until(f.tokExpiry) - 6*time.Minute
+				f.tokMu.Unlock()
+				if remaining < 30*time.Second {
+					remaining = 30 * time.Second
+				}
+				wait = remaining
+			}
+
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	}()
+}
+
 func (f *FCMWakeDispatcher) Wake(phoneID string, payload WakePayload) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	return f.WakeWithContext(ctx, phoneID, payload)
+}
+
+func (f *FCMWakeDispatcher) WakeWithContext(ctx context.Context, phoneID string, payload WakePayload) error {
 	fcmToken, ok := f.store.Lookup(phoneID)
 	if !ok {
 		return ErrPhoneOffline
 	}
-	accessToken, err := f.getAccessToken(context.Background())
+	accessToken, err := f.getAccessToken(ctx)
 	if err != nil {
 		return fmt.Errorf("fcm auth: %w", err)
 	}
@@ -122,7 +173,7 @@ func (f *FCMWakeDispatcher) Wake(phoneID string, payload WakePayload) error {
 	}
 
 	endpoint := fmt.Sprintf("%s/v1/projects/%s/messages:send", f.apiBase, url.PathEscape(f.sa.ProjectID))
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, endpoint, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -239,12 +290,23 @@ func parseRSAPrivateKey(pemStr string) (*rsa.PrivateKey, error) {
 }
 
 type HybridWakeDispatcher struct {
-	ws  *WSWakeHub
-	fcm WakeDispatcher
+	ws         *WSWakeHub
+	fcm        WakeDispatcher
+	ackTimeout time.Duration
 }
 
 func NewHybridWakeDispatcher(ws *WSWakeHub, fcm WakeDispatcher) *HybridWakeDispatcher {
-	return &HybridWakeDispatcher{ws: ws, fcm: fcm}
+	return &HybridWakeDispatcher{
+		ws:         ws,
+		fcm:        fcm,
+		ackTimeout: DefaultWSDirectAckTimeout,
+	}
+}
+
+func (h *HybridWakeDispatcher) SetAckTimeout(d time.Duration) {
+	if d > 0 {
+		h.ackTimeout = d
+	}
 }
 
 func (h *HybridWakeDispatcher) Wake(phoneID string, payload WakePayload) error {
@@ -257,4 +319,97 @@ func (h *HybridWakeDispatcher) Wake(phoneID string, payload WakePayload) error {
 		return h.fcm.Wake(phoneID, payload)
 	}
 	return ErrPhoneOffline
+}
+
+func (h *HybridWakeDispatcher) CanWakeFCM(phoneID string) bool {
+	if h.fcm == nil {
+		return false
+	}
+	if c, ok := h.fcm.(interface{ CanWake(string) bool }); ok {
+		return c.CanWake(phoneID)
+	}
+	return true
+}
+
+func (h *HybridWakeDispatcher) WakeAsync(phoneID string, payload WakePayload, onFail func(code int, reason string)) error {
+	if h.ws != nil {
+		if conn, ok := h.ws.GetConn(phoneID); ok {
+			if conn.directRelay {
+				ackCh, err := h.ws.WakeDirect(conn, payload)
+				if err == nil {
+					go h.watchDirectAckOrFallback(phoneID, conn, ackCh, payload, onFail)
+					return nil
+				}
+				// Immediate write error on WS; fall through to FCM below.
+			} else {
+				if err := h.ws.Wake(phoneID, payload); err == nil {
+					return nil
+				}
+			}
+		}
+	}
+
+	if !h.CanWakeFCM(phoneID) {
+		return ErrPhoneOffline
+	}
+
+	// Dispatch FCM asynchronously so PC receives HTTP 200 and starts /relay handshake + PBKDF2 in parallel.
+	fcmPayload := payload
+	fcmPayload.Direct = false
+	go func() {
+		if err := h.fcm.Wake(phoneID, fcmPayload); err != nil {
+			if onFail != nil {
+				onFail(CloseCodePeerUnavail, "fcm wake failed")
+			}
+		}
+	}()
+	return nil
+}
+
+func (h *HybridWakeDispatcher) watchDirectAckOrFallback(
+	phoneID string,
+	conn *phoneWakeConn,
+	ackCh <-chan struct{},
+	payload WakePayload,
+	onFail func(code int, reason string),
+) {
+	timeout := h.ackTimeout
+	if timeout <= 0 {
+		timeout = DefaultWSDirectAckTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case <-ackCh:
+		// Phone ACKed and attached directly over /api/phone/ws.
+		return
+	case <-conn.done:
+		// If unlock_ack already won before conn closed, ackCh is closed; do not double-fallback.
+		select {
+		case <-ackCh:
+			return
+		default:
+		}
+		conn.claimAckTimeout(payload.SessionID)
+		// Persistent WS dropped before ACK; fall back to FCM immediately.
+	case <-timer.C:
+		if !conn.claimAckTimeout(payload.SessionID) {
+			return
+		}
+		// Half-open/zombie WS socket; evict it and fall back to FCM immediately.
+		h.ws.evictConn(phoneID, conn)
+	}
+
+	if h.CanWakeFCM(phoneID) {
+		fcmPayload := payload
+		fcmPayload.Direct = false
+		if err := h.fcm.Wake(phoneID, fcmPayload); err != nil && onFail != nil {
+			onFail(CloseCodePeerUnavail, "fcm fallback failed")
+		}
+		return
+	}
+	if onFail != nil {
+		onFail(CloseCodePeerUnavail, "phone ws ack timeout")
+	}
 }

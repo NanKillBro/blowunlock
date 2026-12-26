@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -55,6 +56,7 @@ import androidx.lifecycle.lifecycleScope
 import dev.blowunlock.app.R
 import dev.blowunlock.app.data.DeviceStore
 import dev.blowunlock.app.data.EventLogStore
+import dev.blowunlock.app.data.PairedPc
 import dev.blowunlock.app.data.PromptPosition
 import dev.blowunlock.app.network.ActiveUnlockSession
 import dev.blowunlock.app.security.SecureKeyVault
@@ -75,6 +77,7 @@ class UnlockPromptActivity : AppCompatActivity() {
         const val EXTRA_PC_NAME = "pc_name"
         const val EXTRA_PC_OS = "pc_os"
         const val EXTRA_TRANSPORT = "transport"
+        const val EXTRA_WAKE_START_ELAPSED_MS = "wake_start_elapsed_ms"
     }
 
     private data class PromptUiState(
@@ -89,12 +92,16 @@ class UnlockPromptActivity : AppCompatActivity() {
     private val vault = SecureKeyVault()
     private lateinit var store: DeviceStore
     private var session: ActiveUnlockSession? = null
+    private var pairedPc: PairedPc? = null
     private var responded = false
     private var pendingAuthCipher: Cipher? = null
     private var prewarmedCipher: Deferred<Result<Cipher>>? = null
+    private var wakeStartElapsedMs = 0L
+    private var activityCreatedElapsedMs = 0L
     private var uiState by mutableStateOf<PromptUiState?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        activityCreatedElapsedMs = SystemClock.elapsedRealtime()
         super.onCreate(savedInstanceState)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -156,13 +163,16 @@ class UnlockPromptActivity : AppCompatActivity() {
         if (prev != null) {
             PendingUnlockRegistry.releaseDevice(prev.deviceId)
             if (!responded) {
-                CoroutineScope(Dispatchers.IO).launch { prev.sendError("CANCEL") }
+                CoroutineScope(Dispatchers.IO).launch { runCatching { prev.sendError("CANCEL") } }
             }
         }
         session = null
+        pairedPc = null
         responded = false
         pendingAuthCipher = null
         prewarmedCipher = null
+        wakeStartElapsedMs = 0L
+        activityCreatedElapsedMs = SystemClock.elapsedRealtime()
         if (!bindPromptIntent(intent)) {
             closePrompt()
         }
@@ -173,10 +183,12 @@ class UnlockPromptActivity : AppCompatActivity() {
         val pcName = launchIntent.getStringExtra(EXTRA_PC_NAME).orEmpty().ifBlank { "PC" }
         val pcOS = launchIntent.getStringExtra(EXTRA_PC_OS).orEmpty()
         val transport = launchIntent.getStringExtra(EXTRA_TRANSPORT).orEmpty().ifBlank { "Cloud" }
+        wakeStartElapsedMs = launchIntent.getLongExtra(EXTRA_WAKE_START_ELAPSED_MS, 0L)
 
         val pending = PendingUnlockRegistry.take(sessionId) ?: return false
         val active = pending.session
         session = active
+        pairedPc = store.findByDeviceId(active.deviceId)
         uiState = PromptUiState(
             pcName = pcName,
             pcOS = pcOS,
@@ -236,7 +248,7 @@ class UnlockPromptActivity : AppCompatActivity() {
         if (!responded) {
             active?.let { s ->
                 EventLogStore.log("UNLOCK", "Dismissed (${s.transportName}) -> CANCEL")
-                CoroutineScope(Dispatchers.IO).launch { s.sendError("CANCEL") }
+                CoroutineScope(Dispatchers.IO).launch { runCatching { s.sendError("CANCEL") } }
             }
         }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -245,21 +257,28 @@ class UnlockPromptActivity : AppCompatActivity() {
 
     private fun triggerBiometric(preparedCipher: Deferred<Result<Cipher>>? = null) {
         val active = session ?: return
-        val pc = store.findByDeviceId(active.deviceId)
+        val pc = pairedPc ?: store.findByDeviceId(active.deviceId).also { pairedPc = it }
         if (pc == null) {
             rejectAndFinish("NOT_PAIRED")
             return
         }
 
-        val canAuth = BiometricManager.from(this)
-            .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-        if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
-            Toast.makeText(this, getString(R.string.prompt_biometric_unavailable), Toast.LENGTH_LONG).show()
-            rejectAndFinish("APP_ERROR")
-            return
-        }
-
         lifecycleScope.launch {
+            val canAuth = withContext(Dispatchers.IO) {
+                BiometricManager.from(this@UnlockPromptActivity)
+                    .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            }
+            if (isFinishing || isDestroyed || responded) return@launch
+            if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
+                Toast.makeText(
+                    this@UnlockPromptActivity,
+                    getString(R.string.prompt_biometric_unavailable),
+                    Toast.LENGTH_LONG
+                ).show()
+                rejectAndFinish("APP_ERROR")
+                return@launch
+            }
+
             val cipherResult = preparedCipher?.await() ?: withContext(Dispatchers.IO) {
                 runCatching { vault.createBiometricUnsealCipher(pc.deviceId, pc.pwKeyIv) }
             }
@@ -282,11 +301,23 @@ class UnlockPromptActivity : AppCompatActivity() {
 
     private fun launchBiometricPrompt(cipher: Cipher) {
         val active = session ?: return
-        val pc = store.findByDeviceId(active.deviceId)
+        val pc = pairedPc ?: store.findByDeviceId(active.deviceId).also { pairedPc = it }
         if (pc == null) {
             rejectAndFinish("NOT_PAIRED")
             return
         }
+
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val actDelta = nowElapsed - activityCreatedElapsedMs
+        val wakeInfo = if (wakeStartElapsedMs > 0L) {
+            val wakeDelta = nowElapsed - wakeStartElapsedMs
+            UnlockPromptLauncher.recordUnlockPerf("${wakeDelta} ms (${active.transportName})")
+            "wake->bio=${wakeDelta}ms, "
+        } else {
+            UnlockPromptLauncher.recordUnlockPerf("${actDelta} ms (${active.transportName})")
+            ""
+        }
+        EventLogStore.log("PERF", "Biometric requested (${active.transportName}): ${wakeInfo}activity->bio=${actDelta}ms")
 
         val prompt = BiometricPrompt(
             this,
@@ -306,7 +337,7 @@ class UnlockPromptActivity : AppCompatActivity() {
                             EventLogStore.log("UNLOCK", "Approved ${pc.pcName} via ${active.transportName}")
                         } catch (e: Exception) {
                             EventLogStore.log("UNLOCK", "Unseal/send error: ${e.message ?: e.javaClass.simpleName}")
-                            active.sendError("APP_ERROR")
+                            runCatching { active.sendError("APP_ERROR") }
                         }
                         runOnUiThread { closePrompt() }
                     }
@@ -341,7 +372,7 @@ class UnlockPromptActivity : AppCompatActivity() {
             EventLogStore.log("UNLOCK", "Rejected (${active.transportName}) -> $code")
         }
         CoroutineScope(Dispatchers.IO).launch {
-            active?.sendError(code)
+            runCatching { active?.sendError(code) }
             runOnUiThread { closePrompt() }
         }
     }
